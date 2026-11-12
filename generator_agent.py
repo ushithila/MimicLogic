@@ -24,8 +24,10 @@ import random
 from dataclasses import dataclass, field
 
 from puzzle import (ARITY, DIRECTIONS, INSTRUCTIONS, PATTERNS, RULES, RULES_VERSION,
-                    STATEMENT_TYPES, is_giveaway, make_room_id, render, solve_all,
-                    solve_with_trace, statement_key, statement_truth)
+                    SELF_TYPES, STATEMENT_TYPES, count_silent, is_giveaway, is_trap,
+                    make_room_id, pick_layout, render, statement_key, statement_text,
+                    statement_truth)
+from solver import solve_all, solve_with_trace
 
 
 @dataclass
@@ -41,6 +43,15 @@ class Settings:
     min_mimics: int = 1
     max_mimics: int | None = None       # default: about half the chests
     minimize: bool = False              # drop statements that aren't needed
+    mimics: list | None = None          # force these chest ids to be the mimics
+    quiet_chance: float = 0.0           # chance of a 'quiet room' (only 2 chests speak)
+    trap_chance: float = 0.0            # chance a silent chest says 'I am not a mimic'
+    self_weight: float = 0.5            # how often chests talk about themselves
+    allow_self: bool = True             # chests may talk about themselves at all
+    patterns: list | None = None        # pattern names allowed (None = all)
+    directions: bool = True             # "the chest to my right" instead of "Chest B"
+    varied_layout: bool = True          # random chest positions (False: fill in order)
+    layout: list | None = None          # fixed chest positions [(row, col), ...]
     max_repairs: int = 12
     max_attempts: int = 400
 
@@ -52,36 +63,55 @@ class GeneratorAgent:
         self._giveaway_cache = {}
 
     # ---------------------------------------------------------------- DECIDE
-    def decide_settings(self, profile: dict | None = None) -> Settings:
+    def decide_settings(self, profile: dict | None = None, logic=None) -> Settings:
         """
         Map a simple player profile to settings.
         profile = {"level": 1-5, "weak_type": "if_then" | None}
+        logic: a LogicSettings (on/off switches); None means everything is on.
         """
         profile = profile or {}
         level = max(1, min(5, profile.get("level", 1)))
-        table = {  # level: (rows, cols, chests, types, show_count, silent)
-            1: (2, 2, 3, ["is_mimic", "not_mimic"], True, 0),
-            2: (2, 2, 4, ["is_mimic", "not_mimic", "either_one", "same_kind"], True, 0),
-            3: (2, 3, 5, ["is_mimic", "not_mimic", "either_one", "same_kind", "if_then"], True, 0),
-            4: (3, 3, 5, list(STATEMENT_TYPES), True, 1),
-            5: (3, 3, 6, list(STATEMENT_TYPES), False, 1),
+        table = {  # level: (rows, cols, chests, types, show_count, silent, quiet, trap)
+            1: (2, 2, 3, ["is_mimic", "not_mimic"], True, 1, 0.0, 0.0),
+            2: (2, 2, 4, ["is_mimic", "not_mimic", "either_one", "same_kind"], True, 0, 0.0, 0.0),
+            3: (2, 3, 5, ["is_mimic", "not_mimic", "either_one", "same_kind", "if_then",
+                          "next_to"], True, 0, 0.2, 0.3),
+            4: (3, 3, 5, list(STATEMENT_TYPES), True, 1, 0.2, 0.3),
+            5: (3, 3, 6, list(STATEMENT_TYPES), False, 1, 0.0, 0.3),
         }
-        rows, cols, n, types, show, silent = table[level]
+        rows, cols, n, types, show, silent, quiet, trap = table[level]
         weak = profile.get("weak_type")
         if weak and weak not in types:
             types = types + [weak]
-        return Settings(rows=rows, cols=cols, num_chests=n, allowed_types=types,
-                        focus_type=weak, show_mimic_count=show, silent_chests=silent,
-                        minimize=level >= 3)
+        settings = Settings(rows=rows, cols=cols, num_chests=n, allowed_types=types,
+                            focus_type=weak, show_mimic_count=show, silent_chests=silent,
+                            quiet_chance=quiet, trap_chance=trap, minimize=level >= 3)
+        if logic is not None:                   # apply the on/off switches
+            settings.allowed_types = logic.types_for_level(types)
+            settings.patterns = logic.patterns()
+            settings.allow_self = logic.on["self"]
+            settings.directions = logic.on["directions"]
+            settings.varied_layout = logic.on["layout"]
+            settings.quiet_chance *= logic.on["quiet"]
+            settings.trap_chance *= logic.on["trap"]
+            if not logic.on["hidden_count"]:
+                settings.show_mimic_count = True
+            if settings.focus_type not in settings.allowed_types:
+                settings.focus_type = None
+        return settings
 
     # ---------------------------------------------------------------- BUILD
     def _layout(self, s: Settings):
-        cells = [(r, c) for r in range(s.rows) for c in range(s.cols)]
-        chosen = sorted(self.rng.sample(cells, s.num_chests))
+        if s.layout:                            # positions fixed by a brief
+            chosen = sorted(tuple(p) for p in s.layout)
+        else:
+            chosen = pick_layout(s.rows, s.cols, s.num_chests, self.rng, s.varied_layout)
         ids = [chr(ord("A") + i) for i in range(s.num_chests)]
         return [{"id": i, "row": r, "col": c} for i, (r, c) in zip(ids, chosen)]
 
     def _pick_answer(self, chests, s: Settings):
+        if s.mimics:
+            return {c["id"]: c["id"] in s.mimics for c in chests}
         n = len(chests)
         hi = s.max_mimics if s.max_mimics is not None else max(1, n // 2)
         k = self.rng.randint(s.min_mimics, max(s.min_mimics, hi))
@@ -92,18 +122,22 @@ class GeneratorAgent:
         """Every statement this speaker could make that fits the answer, skipping
         statements another chest already makes (taken) and giveaways: statements
         whose truth is settled by the mimic count alone."""
-        others = [c["id"] for c in chests if c["id"] != speaker]
+        ids = [c["id"] for c in chests]
+        others = [i for i in ids if i != speaker]
         by_pos = {(c["row"], c["col"]): c["id"] for c in chests}
         must_be_true = not answer[speaker]
         grid = (s.rows, s.cols)
         out = []
         for t in s.allowed_types:
+            # chests may name themselves in SELF_TYPES ("Chest B and I are the same kind")
+            pool = ids if t in SELF_TYPES and s.allow_self else others
             if t == "pattern":
-                options = [[name] for name in PATTERNS]
+                options = [[name] for name in PATTERNS
+                           if s.patterns is None or name in s.patterns]
             elif ARITY[t] == 1:
-                options = [[o] for o in others]
+                options = [[o] for o in pool]
             else:
-                options = [[a, b] for a in others for b in others if a != b
+                options = [[a, b] for a in pool for b in pool if a != b
                            and not (t in ("either_one", "same_kind") and a > b)]
             for tg in options:
                 stmt = {"speaker": speaker, "type": t, "targets": tg}
@@ -112,21 +146,25 @@ class GeneratorAgent:
                 key = statement_key(stmt)
                 if key in taken:
                     continue
-                if room is not None:
-                    if key not in self._giveaway_cache:
-                        self._giveaway_cache[key] = is_giveaway(stmt, room)
-                    if self._giveaway_cache[key]:
-                        continue
-                if ARITY[t] == 1:  # use a direction word when the target is next door
+                if ARITY[t] == 1 and tg[0] != speaker and s.directions:  # neighbour's direction
                     r, c = pos[speaker]
                     for (dr, dc), word in DIRECTIONS.items():
                         if by_pos.get((r + dr, c + dc)) == tg[0]:
                             stmt["phrase"] = word
+                if ("words", statement_text(stmt)) in taken:   # same words as another chest
+                    continue
+                if room is not None:
+                    ckey = (speaker, key)          # giveaways depend on who says it
+                    if ckey not in self._giveaway_cache:
+                        self._giveaway_cache[ckey] = is_giveaway(stmt, room)
+                    if self._giveaway_cache[ckey]:
+                        continue
                 out.append(stmt)
         return out
 
     def _choose(self, cands, s: Settings):
-        weights = [s.focus_weight if c["type"] == s.focus_type else 1.0 for c in cands]
+        weights = [(s.focus_weight if c["type"] == s.focus_type else 1.0)
+                   * (s.self_weight if c["speaker"] in c["targets"] else 1.0) for c in cands]
         # prefer each type equally, not each target combination
         per_type = {}
         for c in cands:
@@ -135,24 +173,59 @@ class GeneratorAgent:
         return self.rng.choices(cands, weights=weights)[0]
 
     # ---------------------------------------------------------------- GENERATE
-    def generate(self, settings: Settings | None = None, profile: dict | None = None) -> dict:
-        s = settings or self.decide_settings(profile)
+    def generate(self, settings: Settings | None = None, profile: dict | None = None,
+                 logic=None) -> dict:
+        s = settings or self.decide_settings(profile, logic)
         self.level = (profile or {}).get("level")
         if s.num_chests > s.rows * s.cols:
             raise ValueError("More chests than grid cells.")
-        for attempt in range(1, s.max_attempts + 1):
-            room = self._attempt(s)
-            if room:
-                room["meta"]["attempts"] = attempt
-                return room
+        tries = [(s, None)]
+        if settings is None and logic is not None:
+            tries += self._fallbacks(profile, logic, s)
+        for s, note in tries:
+            for attempt in range(1, s.max_attempts + 1):
+                room = self._attempt(s)
+                if room:
+                    room["meta"]["attempts"] = attempt
+                    if note:
+                        room["meta"]["adjusted"] = note
+                    return room
         raise RuntimeError("No uniquely solvable room found; loosen the settings.")
+
+    def _fallbacks(self, profile, logic, s: Settings):
+        """When the logic switches rule out a room at this level (e.g. level 1 with
+        'Chest X is a mimic' off), try every statement type that is on, then the
+        bigger layouts of the levels above."""
+        level = max(1, min(5, (profile or {}).get("level", 1)))
+        out = []
+        if set(s.allowed_types) != set(logic.statement_types()):
+            wide = Settings(**{**s.__dict__, "allowed_types": logic.statement_types(),
+                               "max_attempts": 150})
+            out.append((wide, "uses other clue types, because your logic settings rule out "
+                              f"the usual level {level} ones"))
+        for up in range(level + 1, 6):
+            bigger = self.decide_settings({**(profile or {}), "level": up}, logic)
+            bigger.allowed_types = logic.statement_types()
+            bigger.max_attempts = 150
+            out.append((bigger, f"uses a level {up} layout, because your logic settings "
+                                f"rule out a level {level} room"))
+        if not s.show_mimic_count:              # last resort: show the count
+            shown = Settings(**{**s.__dict__, "allowed_types": logic.statement_types(),
+                                "show_mimic_count": True, "max_attempts": 150})
+            out.append((shown, "shows the mimic count, because your logic settings rule out "
+                               "a hidden-count room"))
+        return out
 
     def _attempt(self, s: Settings):
         chests = self._layout(s)
         pos = {c["id"]: (c["row"], c["col"]) for c in chests}
         answer = self._pick_answer(chests, s)
         speakers = [c["id"] for c in chests]
-        silent = set(self.rng.sample(speakers, min(s.silent_chests, len(speakers) - 1)))
+        n_silent = s.silent_chests
+        quiet = s.show_mimic_count and self.rng.random() < s.quiet_chance
+        if quiet:                                   # 'quiet room': only 2 chests speak
+            n_silent = len(speakers) - 2
+        silent = set(self.rng.sample(speakers, min(n_silent, len(speakers) - 1)))
         room = {
             "id": make_room_id(self.level),
             "grid": {"rows": s.rows, "cols": s.cols},
@@ -171,11 +244,16 @@ class GeneratorAgent:
         for sp in speakers:
             if sp in silent:
                 continue
-            taken = {statement_key(x) for x in stmts.values()}
+            taken = {k for x in stmts.values() for k in (statement_key(x),
+                                                          ("words", statement_text(x)))}
             cands = self._candidates(sp, chests, answer, pos, s, room, taken)
             if cands:
                 stmts[sp] = self._choose(cands, s)
-        room["statements"] = [stmts[k] for k in speakers if k in stmts]
+        order = {c: i for i, c in enumerate(speakers)}
+
+        def assemble():
+            return [stmts[k] for k in speakers if k in stmts]
+        room["statements"] = assemble()
 
         # VERIFY + REVISE
         repairs = 0
@@ -190,23 +268,39 @@ class GeneratorAgent:
             a, b = sols[0], sols[1]
             disputed = [c for c in speakers if a[c] != b[c] and c in stmts and c not in silent]
             pick = self.rng.choice(disputed or list(stmts))
-            taken = {statement_key(x) for k, x in stmts.items() if k != pick}
+            taken = {k2 for k, x in stmts.items() if k != pick
+                     for k2 in (statement_key(x), ("words", statement_text(x)))}
             cands = self._candidates(pick, chests, answer, pos, s, room, taken)
             if not cands:
                 return None
             stmts[pick] = self._choose(cands, s)
-            room["statements"] = [stmts[k] for k in speakers if k in stmts]
+            room["statements"] = assemble()
 
-        if s.minimize:
+        if s.minimize and not quiet:
             # never strip a room below "one more silent chest than asked for"
-            floor = max(2, s.num_chests - s.silent_chests - 1)
+            floor = max(2, s.num_chests - n_silent - 1)
             self._minimize(room, floor)
+        if len(chests) >= 4 and len(room["statements"]) <= 2 < len(chests) - n_silent:
+            return None                 # an accidental quiet room: try again
+
+        # now and then a silent chest says 'I am not a mimic' instead. Every chest would
+        # say that, so it tells you nothing: the chest is still effectively silent.
+        quiet_ids = [c for c in speakers
+                     if c not in {st["speaker"] for st in room["statements"]}]
+        trap = None
+        if quiet_ids and self.rng.random() < s.trap_chance:
+            sp = self.rng.choice(quiet_ids)
+            trap = {"speaker": sp, "type": "not_mimic", "targets": [sp]}
+            room["statements"] = sorted(room["statements"] + [trap],
+                                        key=lambda st: order[st["speaker"]])
 
         # TAG
         result = solve_with_trace(room)
         types = sorted({st["type"] for st in room["statements"]})
         room["meta"] = {
             "skills": types,
+            "quiet_room": quiet,
+            "trap": trap is not None,
             "focus_type": s.focus_type,
             "repairs": repairs,
             "assumption_depth": result["max_depth"],
@@ -241,7 +335,7 @@ class GeneratorAgent:
         """
         compound = sum(st["type"] in ("either_one", "if_then", "same_kind", "pattern")
                        for st in room["statements"])
-        silent = len(room["chests"]) - len(room["statements"])
+        silent = count_silent(room)
         hidden = 0 if room["hints"]["show_mimic_count"] else 1
         big = 1 if len(room["chests"]) >= 5 else 0
         score = (result["max_depth"] + 0.25 * compound + 0.5 * silent

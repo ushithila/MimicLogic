@@ -1,0 +1,535 @@
+[
+  {
+    "id": "L1-20261112-124114-1cf978",
+    "grid": {
+      "rows": 2,
+      "cols": 2
+    },
+    "chests": [
+      {
+        "id": "A",
+        "row": 0,
+        "col": 0
+      },
+      {
+        "id": "B",
+        "row": 0,
+        "col": 1
+      },
+      {
+        "id": "C",
+        "row": 1,
+        "col": 1
+      }
+    ],
+    "statements": [
+      {
+        "speaker": "A",
+        "type": "is_mimic",
+        "targets": [
+          "C"
+        ]
+      },
+      {
+        "speaker": "C",
+        "type": "is_mimic",
+        "targets": [
+          "B"
+        ],
+        "phrase": "above"
+      }
+    ],
+    "hints": {
+      "mimic_count": 1,
+      "show_mimic_count": true
+    },
+    "solution": {
+      "A": "normal",
+      "B": "normal",
+      "C": "mimic"
+    },
+    "rules_version": 4,
+    "rules": [
+      "Every chest is either a Normal chest or a Mimic.",
+      "Normal chests always tell the truth.",
+      "Mimics always lie.",
+      "Chests that say nothing could be either kind.",
+      "'Next to' means directly left, right, above or below (not diagonal).",
+      "When a chest says 'I' or 'me', it means itself.",
+      "Every room has exactly one solution."
+    ],
+    "instructions": [
+      "Read every chest's statement.",
+      "Use the rules to work out which chests must be Mimics.",
+      "Mark each chest as Normal or Mimic.",
+      "Submit your answer. Open only the Normal chests to claim the loot!"
+    ],
+    "meta": {
+      "skills": [
+        "is_mimic"
+      ],
+      "quiet_room": false,
+      "trap": false,
+      "focus_type": null,
+      "repairs": 0,
+      "assumption_depth": 1,
+      "case_splits": 1,
+      "search_nodes": 3,
+      "difficulty": 2,
+      "attempts": 1
+    }
+  },
+  {
+    "id": "L2-20261112-124114-1954ba",
+    "grid": {
+      "rows": 2,
+      "cols": 2
+    },
+    "chests": [
+      {
+        "id": "A",
+        "row": 0,
+        "col": 0
+      },
+      {
+        "id": "B",
+        "row": 0,
+        "col": 1
+      },
+      {
+        "id": "C",
+        "row": 1,
+        "col": 0
+      },
+      {
+        "id": "D",
+        "row": 1,
+        "col": 1
+      }
+    ],
+    "statements": [
+      {
+        "speaker": "A",
+        "type": "either_one",
+        "targets": [
+          "B",
+          "D"
+        ]
+      },
+      {
+        "speaker": "B",
+        "type": "is_mimic",
+        "targets": [
+          "A"
+        ],
+        "phrase": "left"
+      },
+      {
+        "speaker": "C",
+        "type": "either_one",
+        "targets": [
+          "A",
+          "D"
+        ]
+      },
+      {
+        "speaker": "D",
+        "type": "either_one",
+        "targets": [
+          "A",
+          "C"
+        ]
+      }
+    ],
+    "hints": {
+      "mimic_count": 1,
+      "show_mimic_count": true
+    },
+    "solution": {
+      "A": "mimic",
+      "B": "normal",
+      "C": "normal",
+      "D": "normal"
+    },
+    "rules_version": 4,
+    "rules": [
+      "Every chest is either a Normal chest or a Mimic.",
+      "Normal chests always tell the truth.",
+      "Mimics always lie.",
+      "Chests that say nothing could be either kind.",
+      "'Next to' means directly left, right, above or below (not diagonal).",
+      "When a chest says 'I' or 'me', it means itself.",
+      "Every room has exactly one solution."
+    ],
+    "instructions": [
+      "Read every chest's statement.",
+      "Use the rules to work out which chests must be Mimics.",
+      "Mark each chest as Normal or Mimic.",
+      "Submit your answer. Open only the Normal chests to claim the loot!"
+    ],
+    "meta": {
+      "skills": [
+        "either_one",
+        "is_mimic"
+      ],
+      "quiet_room": false,
+      "trap": false,
+      "focus_type": null,
+      "repairs": 0,
+      "assumption_depth": 1,
+      "case_splits": 1,
+      "search_nodes": 3,
+      "difficulty": 2,
+      "attempts": 1
+    }
+  },
+  {
+    "id": "L3-20261112-124114-24d23e",
+    "grid": {
+      "rows": 2,
+      "cols": 3
+    },
+    "chests": [
+      {
+        "id": "A",
+        "row": 0,
+        "col": 1
+      },
+      {
+        "id": "B",
+        "row": 0,
+        "col": 2
+      },
+      {
+        "id": "C",
+        "row": 1,
+        "col": 0
+      },
+      {
+        "id": "D",
+        "row": 1,
+        "col": 1
+      },
+      {
+        "id": "E",
+        "row": 1,
+        "col": 2
+      }
+    ],
+    "statements": [
+      {
+        "speaker": "A",
+        "type": "not_mimic",
+        "targets": [
+          "A"
+        ]
+      },
+      {
+        "speaker": "B",
+        "type": "is_mimic",
+        "targets": [
+          "C"
+        ]
+      },
+      {
+        "speaker": "C",
+        "type": "not_mimic",
+        "targets": [
+          "D"
+        ],
+        "phrase": "right"
+      },
+      {
+        "speaker": "D",
+        "type": "is_mimic",
+        "targets": [
+          "A"
+        ],
+        "phrase": "above"
+      },
+      {
+        "speaker": "E",
+        "type": "is_mimic",
+        "targets": [
+          "D"
+        ],
+        "phrase": "left"
+      }
+    ],
+    "hints": {
+      "mimic_count": 2,
+      "show_mimic_count": true
+    },
+    "solution": {
+      "A": "normal",
+      "B": "normal",
+      "C": "mimic",
+      "D": "mimic",
+      "E": "normal"
+    },
+    "rules_version": 4,
+    "rules": [
+      "Every chest is either a Normal chest or a Mimic.",
+      "Normal chests always tell the truth.",
+      "Mimics always lie.",
+      "Chests that say nothing could be either kind.",
+      "'Next to' means directly left, right, above or below (not diagonal).",
+      "When a chest says 'I' or 'me', it means itself.",
+      "Every room has exactly one solution."
+    ],
+    "instructions": [
+      "Read every chest's statement.",
+      "Use the rules to work out which chests must be Mimics.",
+      "Mark each chest as Normal or Mimic.",
+      "Submit your answer. Open only the Normal chests to claim the loot!"
+    ],
+    "meta": {
+      "skills": [
+        "is_mimic",
+        "not_mimic"
+      ],
+      "quiet_room": false,
+      "trap": true,
+      "focus_type": null,
+      "repairs": 2,
+      "assumption_depth": 1,
+      "case_splits": 1,
+      "search_nodes": 3,
+      "difficulty": 2,
+      "attempts": 1
+    }
+  },
+  {
+    "id": "L4-20261112-124114-3cf1b8",
+    "grid": {
+      "rows": 3,
+      "cols": 3
+    },
+    "chests": [
+      {
+        "id": "A",
+        "row": 0,
+        "col": 1
+      },
+      {
+        "id": "B",
+        "row": 1,
+        "col": 0
+      },
+      {
+        "id": "C",
+        "row": 1,
+        "col": 1
+      },
+      {
+        "id": "D",
+        "row": 2,
+        "col": 0
+      },
+      {
+        "id": "E",
+        "row": 2,
+        "col": 1
+      }
+    ],
+    "statements": [
+      {
+        "speaker": "A",
+        "type": "next_to",
+        "targets": [
+          "B"
+        ]
+      },
+      {
+        "speaker": "B",
+        "type": "either_one",
+        "targets": [
+          "C",
+          "D"
+        ]
+      },
+      {
+        "speaker": "C",
+        "type": "pattern",
+        "targets": [
+          "none_adjacent"
+        ]
+      },
+      {
+        "speaker": "D",
+        "type": "is_mimic",
+        "targets": [
+          "C"
+        ]
+      }
+    ],
+    "hints": {
+      "mimic_count": 2,
+      "show_mimic_count": true
+    },
+    "solution": {
+      "A": "normal",
+      "B": "normal",
+      "C": "mimic",
+      "D": "normal",
+      "E": "mimic"
+    },
+    "rules_version": 4,
+    "rules": [
+      "Every chest is either a Normal chest or a Mimic.",
+      "Normal chests always tell the truth.",
+      "Mimics always lie.",
+      "Chests that say nothing could be either kind.",
+      "'Next to' means directly left, right, above or below (not diagonal).",
+      "When a chest says 'I' or 'me', it means itself.",
+      "Every room has exactly one solution."
+    ],
+    "instructions": [
+      "Read every chest's statement.",
+      "Use the rules to work out which chests must be Mimics.",
+      "Mark each chest as Normal or Mimic.",
+      "Submit your answer. Open only the Normal chests to claim the loot!"
+    ],
+    "meta": {
+      "skills": [
+        "either_one",
+        "is_mimic",
+        "next_to",
+        "pattern"
+      ],
+      "quiet_room": false,
+      "trap": false,
+      "focus_type": null,
+      "repairs": 2,
+      "assumption_depth": 1,
+      "case_splits": 1,
+      "search_nodes": 3,
+      "difficulty": 2,
+      "attempts": 1
+    }
+  },
+  {
+    "id": "L5-20261112-124114-764ed0",
+    "grid": {
+      "rows": 3,
+      "cols": 3
+    },
+    "chests": [
+      {
+        "id": "A",
+        "row": 0,
+        "col": 2
+      },
+      {
+        "id": "B",
+        "row": 1,
+        "col": 0
+      },
+      {
+        "id": "C",
+        "row": 1,
+        "col": 1
+      },
+      {
+        "id": "D",
+        "row": 2,
+        "col": 0
+      },
+      {
+        "id": "E",
+        "row": 2,
+        "col": 1
+      },
+      {
+        "id": "F",
+        "row": 2,
+        "col": 2
+      }
+    ],
+    "statements": [
+      {
+        "speaker": "B",
+        "type": "is_mimic",
+        "targets": [
+          "F"
+        ]
+      },
+      {
+        "speaker": "C",
+        "type": "not_mimic",
+        "targets": [
+          "F"
+        ]
+      },
+      {
+        "speaker": "D",
+        "type": "either_one",
+        "targets": [
+          "C",
+          "F"
+        ]
+      },
+      {
+        "speaker": "E",
+        "type": "if_then",
+        "targets": [
+          "B",
+          "A"
+        ]
+      },
+      {
+        "speaker": "F",
+        "type": "not_mimic",
+        "targets": [
+          "E"
+        ],
+        "phrase": "left"
+      }
+    ],
+    "hints": {
+      "mimic_count": 3,
+      "show_mimic_count": false
+    },
+    "solution": {
+      "A": "mimic",
+      "B": "mimic",
+      "C": "normal",
+      "D": "mimic",
+      "E": "normal",
+      "F": "normal"
+    },
+    "rules_version": 4,
+    "rules": [
+      "Every chest is either a Normal chest or a Mimic.",
+      "Normal chests always tell the truth.",
+      "Mimics always lie.",
+      "Chests that say nothing could be either kind.",
+      "'Next to' means directly left, right, above or below (not diagonal).",
+      "When a chest says 'I' or 'me', it means itself.",
+      "Every room has exactly one solution."
+    ],
+    "instructions": [
+      "Read every chest's statement.",
+      "Use the rules to work out which chests must be Mimics.",
+      "Mark each chest as Normal or Mimic.",
+      "Submit your answer. Open only the Normal chests to claim the loot!"
+    ],
+    "meta": {
+      "skills": [
+        "either_one",
+        "if_then",
+        "is_mimic",
+        "not_mimic"
+      ],
+      "quiet_room": false,
+      "trap": false,
+      "focus_type": null,
+      "repairs": 12,
+      "assumption_depth": 1,
+      "case_splits": 1,
+      "search_nodes": 3,
+      "difficulty": 3,
+      "attempts": 4
+    }
+  }
+]

@@ -1,22 +1,29 @@
 """
 Mimic Logic - a bank of ready-made rooms, refilled in the background.
 
-The ReAct agent takes 10-30 seconds per room. The bank keeps one finished,
-verified room per level (saved to a file, so they survive restarts). When the
-player picks a level, they get that level's room instantly, and a background
-worker builds its replacement while they play.
+The ReAct agent takes 10-30 seconds per room. While the player solves a room,
+the bank builds the rooms they can reach next: one for the level they move to if
+they get it right (harder) and one for the level they move to if they get it wrong
+(easier). Rooms are saved to a file, so they survive restarts, and a saved room for
+any level is used before a new one is built.
 
 The agent keeps per-run state in a shared SESSION, so two rooms must never be
 generated at once. The bank uses a single worker thread that builds one room at
 a time; the level the player is waiting for always goes to the front of the line.
+
+Rooms must also fit the player's logic switches (logic_settings.py): pass
+accept=logic.fits and the bank only hands out, and only counts, rooms that fit.
+Rooms that don't fit are kept (they fit again if the switch goes back on), up to
+MAX_KEPT per level.
 
 Saved rooms are stamped with the rules version (puzzle.RULES_VERSION). When a rule
 changes what a statement means, rooms saved under the old rules are thrown away.
 
 Usage:
     bank = RoomBank(generate)          # generate: level -> room
-    bank.start(first=1)                # fills empty levels in the background
+    bank.want([1])                     # build a level 1 room in the background
     room = bank.get(1)                 # instant if a level 1 room is ready
+    bank.want([2, 1])                  # while they play: the harder and easier next rooms
 """
 
 from __future__ import annotations
@@ -26,9 +33,11 @@ import os
 import threading
 from collections import deque
 
-from puzzle import RULES_VERSION, solve_all
+from puzzle import RULES_VERSION
+from solver import solve_all
 
 LEVELS = (1, 2, 3, 4, 5)
+MAX_KEPT = 4            # rooms kept per level, counting ones that don't fit the switches
 
 
 def is_valid(room: dict) -> bool:
@@ -45,8 +54,9 @@ def is_valid(room: dict) -> bool:
 
 class RoomBank:
     def __init__(self, generate, path: str = "room_bank.json", per_level: int = 1,
-                 max_tries: int = 3):
+                 max_tries: int = 3, accept=None):
         self.generate = generate
+        self.accept = accept or (lambda room: True)
         self.path = path
         self.per_level = per_level
         self.max_tries = max_tries
@@ -80,43 +90,46 @@ class RoomBank:
             pass                                # saving is a convenience, not required
 
     # ----------------------------------------------------------- public API
-    def start(self, first: int | None = None):
-        """Start the worker and queue every level that needs rooms: `first` and its
-        neighbours first (the player can only move one level at a time), then the rest."""
-        near = [first, first + 1, first - 1] if first in LEVELS else []
-        order = [l for l in near if l in LEVELS] + [l for l in LEVELS if l not in near]
+    def _fitting(self, level: int) -> list:
+        return [r for r in self.rooms[level] if self.accept(r)]
+
+    def want(self, levels):
+        """Make sure each of these levels has a ready room, building any that are missing
+        in the given order. Only levels the player can reach next are ever built."""
         with self.cond:
-            for lvl in order:
-                self._request(lvl)
+            for lvl in reversed([l for l in dict.fromkeys(levels) if l in LEVELS]):
+                if len(self._fitting(lvl)) < self.per_level:
+                    self._request(lvl, urgent=True)   # reversed + front = given order
+        self._start_worker()
+
+    def _start_worker(self):
         if self.worker is None:
             self.worker = threading.Thread(target=self._work, daemon=True)
             self.worker.start()
 
     def ready(self, level: int) -> bool:
         with self.cond:
-            return bool(self.rooms[level])
+            return bool(self._fitting(level))
 
     def status(self) -> dict[int, int]:
+        """Rooms ready per level (only rooms that fit the current switches)."""
         with self.cond:
-            return {lvl: len(rs) for lvl, rs in self.rooms.items()}
+            return {lvl: len(self._fitting(lvl)) for lvl in LEVELS}
 
     def get(self, level: int) -> dict:
         """Take a room for this level, waiting if none is ready, and queue a replacement."""
         with self.cond:
-            if not self.rooms[level]:
+            if not self._fitting(level):
                 self.errors.pop(level, None)
                 self._request(level, urgent=True)
-                while not self.rooms[level] and level not in self.errors:
+                self._start_worker()
+                while not self._fitting(level) and level not in self.errors:
                     self.cond.wait()
-                if not self.rooms[level]:
+                if not self._fitting(level):
                     raise RuntimeError(self.errors.pop(level))
-            room = self.rooms[level].pop(0)
+            room = self._fitting(level)[0]
+            self.rooms[level].remove(room)
             self._save()
-            # The player's next room is at this level or one level up or down, so refill
-            # those first, in that order (this level's replacement goes to the very front).
-            for lvl in (level - 1, level + 1, level):
-                if lvl in LEVELS and len(self.rooms[lvl]) < self.per_level:
-                    self._request(lvl, urgent=True)
             return room
 
     # ----------------------------------------------------------- worker
@@ -136,14 +149,14 @@ class RoomBank:
                 while not self.queue:
                     self.cond.wait()
                 level = self.queue.popleft()
-                if len(self.rooms[level]) >= self.per_level:
+                if len(self._fitting(level)) >= self.per_level:
                     continue
                 self.building = level
             room, error = None, None
             for _ in range(self.max_tries):     # generate outside the lock
                 try:
                     candidate = self.generate(level)
-                    if is_valid(candidate):
+                    if is_valid(candidate) and self.accept(candidate):
                         room = candidate
                         break
                     error = "generated room failed verification"
@@ -153,8 +166,11 @@ class RoomBank:
                 self.building = None
                 if room is not None:
                     self.rooms[level].append(room)
+                    while len(self.rooms[level]) > MAX_KEPT:     # drop old misfits first
+                        misfits = [r for r in self.rooms[level] if not self.accept(r)]
+                        self.rooms[level].remove(misfits[0] if misfits else self.rooms[level][0])
                     self._save()
-                    if len(self.rooms[level]) < self.per_level:
+                    if len(self._fitting(level)) < self.per_level:
                         self._request(level)
                 else:
                     self.errors[level] = error or "generation failed"

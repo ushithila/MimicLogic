@@ -1,7 +1,9 @@
 """
-Mimic Logic - core puzzle model, rules, and solver.
+Mimic Logic - core puzzle model and rules: statement types, what each statement means,
+design checks (giveaways, duplicates), and the text renderer. The solvers live in
+solver.py.
 
-Shared by the generator, the solver agent and the game screen.
+Shared by the generators, the solver agent and the game screen.
 Basic rules only: Normal chests tell the truth, Mimics lie.
 
 A room follows the format in the team's Demo Plan:
@@ -27,7 +29,7 @@ from typing import Callable
 # older version (e.g. in the room bank) are discarded instead of being shown.
 #   1: first version
 #   2: "diagonal" means a complete edge-to-edge diagonal; no giveaway or duplicate statements
-RULES_VERSION = 2
+RULES_VERSION = 4
 
 
 def make_room_id(level: int | None = None) -> str:
@@ -46,6 +48,7 @@ RULES = [
     "Mimics always lie.",
     "Chests that say nothing could be either kind.",
     "'Next to' means directly left, right, above or below (not diagonal).",
+    "When a chest says 'I' or 'me', it means itself.",
     "Every room has exactly one solution.",
 ]
 
@@ -124,15 +127,46 @@ PATTERNS: dict[str, tuple[Callable, str]] = {
 # Statement types
 # --------------------------------------------------------------------------
 
-STATEMENT_TYPES = ["is_mimic", "not_mimic", "either_one", "if_then", "same_kind", "pattern"]
+STATEMENT_TYPES = ["is_mimic", "not_mimic", "either_one", "if_then", "same_kind",
+                   "next_to", "pattern"]
 
 # How many chest targets each type takes (pattern takes a shape name instead).
 ARITY = {"is_mimic": 1, "not_mimic": 1, "either_one": 2,
-         "if_then": 2, "same_kind": 2, "pattern": 0}
+         "if_then": 2, "same_kind": 2, "next_to": 1, "pattern": 0}
+
+# A chest may name itself in these types ("Chest B and I are the same kind",
+# "I am next to a mimic"). "I am a mimic" is impossible for Normal and Mimic chests,
+# so is_mimic never targets the speaker; "I am not a mimic" is the trap below.
+SELF_TYPES = {"if_then", "next_to"}
+# Chests can only name themselves where it makes a real clue. "Exactly one of Chest C and
+# me is a mimic" always means C is a mimic, and "Chest C and I are the same kind" always
+# means C is Normal, whichever kind the speaker is, so those are never used.
+
+# New clue types announced to the player when a level is first reached:
+# (text, the logic switch it depends on, or None). Switched-off items aren't announced.
+LEVEL_UNLOCKS = {
+    2: [("Exactly one of ... is a mimic", "either_one"),
+        ("... are the same kind", "same_kind")],
+    3: [("If ... is a mimic, then ... is a mimic", "if_then"),
+        ("... is next to a mimic", "next_to"),
+        ("Chests can talk about themselves (\"If I am a mimic, then Chest B is a mimic\")",
+         "self"),
+        ("Quiet rooms: sometimes only two chests speak", "quiet")],
+    4: [("Patterns (rows, columns, diagonals, L shapes, no two side by side)", "pattern")],
+    5: [("The mimic count is hidden", "hidden_count")],
+}
 
 DIRECTIONS = {(0, 1): "right", (0, -1): "left", (1, 0): "below", (-1, 0): "above"}
 DIRECTION_WORDS = {"right": "the chest to my right", "left": "the chest to my left",
                    "below": "the chest below me", "above": "the chest above me"}
+
+
+def pick_layout(rows: int, cols: int, n: int, rng, varied: bool = True) -> list:
+    """Cells for n chests, in reading order (so letters run left to right, top to
+    bottom). varied=True picks random cells, so rooms get different shapes: gaps,
+    corners, checkerboards. varied=False fills cells in order (the old behaviour)."""
+    cells = [(r, c) for r in range(rows) for c in range(cols)]
+    return sorted(rng.sample(cells, n)) if varied else cells[:n]
 
 
 def grid_of(room: dict) -> tuple[int, int]:
@@ -153,6 +187,8 @@ def statement_truth(stmt: dict, is_mimic: dict, pos: dict, grid=None) -> bool:
         return (not is_mimic[tg[0]]) or is_mimic[tg[1]]
     if t == "same_kind":
         return is_mimic[tg[0]] == is_mimic[tg[1]]
+    if t == "next_to":
+        return any(is_mimic[n] for n in neighbours(tg[0], pos))
     if t == "pattern":
         cells = {pos[c] for c, m in is_mimic.items() if m}
         if grid is None:
@@ -161,16 +197,38 @@ def statement_truth(stmt: dict, is_mimic: dict, pos: dict, grid=None) -> bool:
     raise ValueError(f"unknown statement type {t}")
 
 
-def statement_vars(stmt: dict, chest_ids: list) -> list:
+def neighbours(chest: str, pos: dict) -> list:
+    """Chests directly left, right, above or below this one."""
+    r, c = pos[chest]
+    at = {p: i for i, p in pos.items()}
+    return [at[(r + dr, c + dc)] for dr, dc in DIRECTIONS if (r + dr, c + dc) in at]
+
+
+def statement_vars(stmt: dict, chest_ids: list, pos: dict | None = None) -> list:
     """Chests whose type this statement's truth depends on (speaker included)."""
-    if stmt["type"] == "pattern":
+    if stmt["type"] == "pattern" or (stmt["type"] == "next_to" and pos is None):
         return list(chest_ids)
-    return [stmt["speaker"]] + list(stmt["targets"])
+    if stmt["type"] == "next_to":
+        return list(dict.fromkeys([stmt["speaker"]] + neighbours(stmt["targets"][0], pos)))
+    return list(dict.fromkeys([stmt["speaker"]] + list(stmt["targets"])))
+
+
+def is_trap(stmt: dict) -> bool:
+    """'I am not a mimic': any chest can say it, so it tells the player nothing.
+    Used now and then in place of a silent chest, to tempt players."""
+    return stmt["type"] == "not_mimic" and stmt["targets"] == [stmt["speaker"]]
+
+
+def count_silent(room: dict) -> int:
+    """Chests that give no clue: silent ones plus 'I am not a mimic' traps."""
+    clues = {s["speaker"] for s in room["statements"] if not is_trap(s)}
+    return len(room["chests"]) - len(clues)
 
 
 def statement_text(stmt: dict) -> str:
-    """Readable wording, e.g. 'The chest to my right is a mimic.'"""
-    t, tg, phrase = stmt["type"], stmt["targets"], stmt.get("phrase")
+    """Readable wording, e.g. 'The chest to my right is a mimic.', 'Chest B and I are
+    the same kind.'"""
+    t, tg, phrase, me = stmt["type"], stmt["targets"], stmt.get("phrase"), stmt["speaker"]
 
     def name(i):
         if i == 0 and phrase and ARITY[t] == 1:
@@ -183,7 +241,18 @@ def statement_text(stmt: dict) -> str:
     if t == "is_mimic":
         return cap(f"{name(0)} is a mimic.")
     if t == "not_mimic":
-        return cap(f"{name(0)} is not a mimic.")
+        return "I am not a mimic." if tg[0] == me else cap(f"{name(0)} is not a mimic.")
+    if t == "next_to":
+        return "I am next to a mimic." if tg[0] == me else cap(f"{name(0)} is next to a mimic.")
+    if me in tg:                                    # two-target statements about the speaker
+        other = f"Chest {tg[1] if tg[0] == me else tg[0]}"
+        if t == "either_one":
+            return f"Exactly one of {other} and me is a mimic."
+        if t == "same_kind":
+            return f"{other} and I are the same kind."
+        if t == "if_then":
+            return (f"If I am a mimic, then {other} is a mimic." if tg[0] == me
+                    else f"If {other} is a mimic, then I am a mimic.")
     if t == "either_one":
         return f"Exactly one of Chest {tg[0]} and Chest {tg[1]} is a mimic."
     if t == "if_then":
@@ -203,16 +272,30 @@ SYMMETRIC = {"either_one", "same_kind"}
 
 
 def statement_key(stmt: dict) -> tuple:
-    """What a statement says, ignoring who says it ('A and B' == 'B and A')."""
+    """What a statement says, ignoring who says it ('A and B' == 'B and A').
+    A chest naming itself ('I', 'me') is stored by its id, so 'B and I are the same
+    kind' said by A equals 'A and B are the same kind' said by anyone. One-chest
+    statements about the speaker ('I am next to a mimic') are kept apart."""
+    if stmt["targets"] == [stmt["speaker"]]:     # 'I am ...' differs from 'Chest B is ...'
+        return (stmt["type"], "self", stmt["speaker"])
     tg = sorted(stmt["targets"]) if stmt["type"] in SYMMETRIC else list(stmt["targets"])
     return (stmt["type"], tuple(tg))
 
 
-def is_giveaway(stmt: dict, room: dict) -> bool:
-    """True if the statement's truth is settled before solving anything: it is the same
-    in every arrangement allowed by the mimic-count hint (or in every arrangement at all,
-    when the count is hidden). E.g. 'The mimics fill a diagonal line' with 1 mimic is
-    always false, so the speaker is obviously a Mimic."""
+def giveaway_reveals(stmt: dict, room: dict) -> list[str]:
+    """The chests a statement settles on its own (with the mimic-count hint), whichever
+    kind its speaker is. Empty if it settles nothing, which is what a clue should do.
+    Examples of giveaways:
+    - its truth is fixed by the count alone ('The mimics fill a diagonal line' with
+      1 mimic is always false, so the speaker is obviously a Mimic);
+    - only one kind of speaker can say it ('If Chest B is a mimic, then I am a mimic'
+      can only come from a Normal chest);
+    - it settles another chest either way ('Exactly one of Chest C and me is a mimic':
+      a Normal speaker means C is the mimic, and a Mimic speaker means both are, so C
+      is a mimic whatever the speaker is).
+    'I am not a mimic' (the trap) is never a giveaway: any chest can say it."""
+    if is_trap(stmt):
+        return []
     ids = [c["id"] for c in room["chests"]]
     pos = {c["id"]: (c["row"], c["col"]) for c in room["chests"]}
     grid = grid_of(room)
@@ -222,168 +305,53 @@ def is_giveaway(stmt: dict, room: dict) -> bool:
     else:
         sets = (combo for k in range(1, len(ids) + 1)
                 for combo in itertools.combinations(ids, k))
-    seen = set()
+    sp = stmt["speaker"]
+    named = list(dict.fromkeys([sp] + [t for t in stmt["targets"] if t in pos]))
+    seen = {c: set() for c in named}           # kinds each named chest can be
+    truths = set()
     for mimics in sets:
         m = {c: c in mimics for c in ids}
-        seen.add(statement_truth(stmt, m, pos, grid))
-        if len(seen) == 2:
-            return False
-    return True
+        truth = statement_truth(stmt, m, pos, grid)
+        truths.add(truth)
+        if truth == (not m[sp]):            # this arrangement lets the speaker say it
+            for c in named:
+                seen[c].add(m[c])
+        if len(truths) == 2 and all(len(v) == 2 for v in seen.values()):
+            return []
+    if len(truths) < 2:
+        return [sp]
+    return [c for c in named if len(seen[c]) < 2]
+
+
+def is_giveaway(stmt: dict, room: dict) -> bool:
+    """True if the statement settles some chest on its own (see giveaway_reveals)."""
+    return bool(giveaway_reveals(stmt, room))
 
 
 def design_problems(room: dict) -> list[str]:
     """Statements that make a room worse without making it wrong."""
-    problems, said = [], {}
+    problems, said, words = [], {}, {}
     for s in room["statements"]:
-        key = statement_key(s)
+        key, text = statement_key(s), statement_text(s)
         if key in said:
             problems.append(f"{s['speaker']} and {said[key]} make the same statement "
-                            f"(\"{statement_text(s)}\").")
+                            f"(\"{text}\").")
+        elif text in words and not is_trap(s):
+            # same words, different meaning ("I am next to a mimic" from two chests):
+            # it reads like a repeat, so avoid it
+            problems.append(f"{s['speaker']} and {words[text]} say the same words "
+                            f"(\"{text}\"), which reads like a repeat.")
         said.setdefault(key, s["speaker"])
-        if is_giveaway(s, room):
-            problems.append(f"{s['speaker']}'s statement \"{statement_text(s)}\" is settled by "
-                            "the mimic count alone, which gives the answer away.")
+        words.setdefault(text, s["speaker"])
+        revealed = giveaway_reveals(s, room)
+        if revealed:
+            problems.append(f"{s['speaker']}'s statement \"{statement_text(s)}\" settles "
+                            f"whether {' and '.join(revealed)} "
+                            f"{'is a mimic' if len(revealed) == 1 else 'are mimics'} on its "
+                            "own, whichever kind the speaker is, which gives the answer away.")
+    if sum(is_trap(s) for s in room["statements"]) > 1:
+        problems.append("More than one chest says \"I am not a mimic.\" Use the trap at most once.")
     return problems
-
-
-# --------------------------------------------------------------------------
-# Solver
-# --------------------------------------------------------------------------
-
-def _constraints(room: dict):
-    """Turn a room into (variables, [constraint(vars, check)])."""
-    ids = [c["id"] for c in room["chests"]]
-    pos = {c["id"]: (c["row"], c["col"]) for c in room["chests"]}
-    grid = grid_of(room)
-    cons = []
-    for s in room["statements"]:
-        def check(m, s=s):  # a statement is true exactly when its speaker is Normal
-            return statement_truth(s, m, pos, grid) == (not m[s["speaker"]])
-        cons.append((statement_vars(s, ids), check, s))
-    h = room.get("hints", {})
-    if h.get("show_mimic_count"):
-        k = h["mimic_count"]
-        cons.append((ids, lambda m, k=k: sum(m.values()) == k, None))
-    return ids, cons
-
-
-def solve_all(room: dict, limit: int | None = None) -> list[dict]:
-    """Brute force: every assignment that fits. Ground truth for testing."""
-    ids, cons = _constraints(room)
-    out = []
-    for bits in itertools.product((False, True), repeat=len(ids)):
-        m = dict(zip(ids, bits))
-        if all(check(m) for _, check, _ in cons):
-            out.append({c: ("mimic" if v else "normal") for c, v in m.items()})
-            if limit and len(out) >= limit:
-                break
-    return out
-
-
-def solve_with_trace(room: dict) -> dict:
-    """
-    Human-style solver: forced deductions first, case split only when stuck.
-    Returns solution(s), a readable trace and metrics (nodes, case splits).
-    """
-    ids, cons = _constraints(room)
-    stats = {"nodes": 0, "case_splits": 0, "max_depth": 0}
-    trace: list[str] = []
-    solutions: list[dict] = []
-
-    def kind(v):
-        return "a Mimic" if v else "Normal"
-
-    def label(s):
-        return f"{s['speaker']}'s statement" if s else "the mimic-count hint"
-
-    def consistent(assign):
-        for vs, check, _ in cons:
-            if all(v in assign for v in vs) and not check({v: assign[v] for v in vs}):
-                return False
-        return True
-
-    def propagate(assign, depth):
-        """Repeatedly apply constraints with exactly one unknown chest."""
-        changed = True
-        while changed:
-            changed = False
-            # mimic-count hint: once the count is reached (or every unknown
-            # chest is needed to reach it), the rest follow at once
-            h = room.get("hints", {})
-            if h.get("show_mimic_count"):
-                k = h["mimic_count"]
-                found = sum(assign.get(v, False) for v in ids)
-                unknown = [v for v in ids if v not in assign]
-                if found > k or found + len(unknown) < k:
-                    trace.append("  " * depth + "Contradiction in the mimic-count hint.")
-                    return False
-                if unknown and (found == k or found + len(unknown) == k):
-                    val = found < k
-                    for v in unknown:
-                        assign[v] = val
-                    trace.append("  " * depth + f"From the mimic-count hint: "
-                                 f"{', '.join(unknown)} {'is' if len(unknown) == 1 else 'are'} "
-                                 f"{'Mimic' if val else 'Normal'}{'s' if val and len(unknown) > 1 else ''}"
-                                 ".")
-                    changed = True
-            for vs, check, s in cons:
-                unknown = [v for v in vs if v not in assign]
-                if len(unknown) != 1:
-                    continue
-                u = unknown[0]
-                ok = [val for val in (False, True)
-                      if check({**{v: assign[v] for v in vs if v in assign}, u: val})]
-                if not ok:
-                    trace.append("  " * depth + f"Contradiction in {label(s)}.")
-                    return False
-                if len(ok) == 1:
-                    assign[u] = ok[0]
-                    trace.append("  " * depth + f"From {label(s)}: {u} is {kind(ok[0])}.")
-                    changed = True
-            if not consistent(assign):
-                trace.append("  " * depth + "Contradiction.")
-                return False
-        return True
-
-    def search(assign, depth):
-        stats["nodes"] += 1
-        if not propagate(assign, depth):
-            return
-        unknown = [v for v in ids if v not in assign]
-        if not unknown:
-            solutions.append({c: ("mimic" if v else "normal") for c, v in assign.items()})
-            trace.append("  " * depth + "Everything fits.")
-            return
-        # split on the chest that appears in the most constraints
-        u = max(unknown, key=lambda v: sum(v in vs for vs, _, _ in cons))
-        stats["case_splits"] += 1
-        stats["max_depth"] = max(stats["max_depth"], depth + 1)  # nested assumptions
-        for val in (True, False):
-            trace.append("  " * depth + f"Assume {u} is {kind(val)}:")
-            search(dict(assign) | {u: val}, depth + 1)
-            if len(solutions) > 1:
-                return
-
-    search({}, 0)
-    return {"solutions": solutions, "trace": trace, **stats}
-
-
-def check_answer(room: dict, answer: dict) -> tuple[bool, str]:
-    """Is a player's answer right? If not, name the first rule it breaks."""
-    ids, cons = _constraints(room)
-    m = {c: answer.get(c) == "mimic" for c in ids}
-    for vs, check, s in cons:
-        if not check({v: m[v] for v in vs}):
-            if s is None:
-                return False, (f"You marked {sum(m.values())} mimic(s), but this room has "
-                               f"{room['hints']['mimic_count']}.")
-            who = "Normal" if not m[s["speaker"]] else "a Mimic"
-            truth = "false" if not m[s["speaker"]] else "true"
-            return False, (f"You marked {s['speaker']} as {who}, but its statement "
-                           f"\"{statement_text(s)}\" would be {truth}.")
-    if answer != room["solution"]:
-        return False, "This fits the clues, but it isn't the room's answer."
-    return True, "Correct!"
 
 
 HIDDEN_COUNT_LINES = [
@@ -403,9 +371,11 @@ def mimic_label(room: dict) -> str:
     return f"Mimics: ???  ({line})"
 
 
-def rules_text() -> list[str]:
+def rules_text(show_patterns: bool = True) -> list[str]:
+    """The rules shown to players. Pattern definitions only once patterns are unlocked."""
     lines = ["RULES"] + [f"  - {r}" for r in RULES]
-    lines += ["", "PATTERNS"] + [f"  - {r}" for r in PATTERN_RULES]
+    if show_patterns:
+        lines += ["", "PATTERNS"] + [f"  - {r}" for r in PATTERN_RULES]
     lines += ["", "HOW TO PLAY"] + [f"  {i}. {s}" for i, s in enumerate(INSTRUCTIONS, 1)]
     return lines
 

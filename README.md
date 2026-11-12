@@ -1,24 +1,31 @@
-# Mimic Logic: Puzzle Generator
+# Mimic Logic: Puzzle Generator and Solver
 
-Generates grid-based Mimic Logic rooms with the basic rules (Normal chests tell the truth, Mimics lie). Every room is checked by the solver and has exactly one answer.
+Generates grid-based Mimic Logic rooms with the basic rules (Normal chests tell the truth, Mimics lie), solves them, and gives players hints. Every room is checked by the symbolic solver and has exactly one answer.
 
-There are two generators:
+Two agents, both built with LangChain's `create_agent` on `openai/gpt-4.1-mini` through OpenRouter:
 
-- **The ReAct agent** (`Mimic_Logic_ReAct_Generator.ipynb`): a language model (`openai/gpt-4.1-mini` through OpenRouter, built with LangChain's `create_agent`) designs each room, reads the solver's feedback, and revises. This is the main generator.
-- **The algorithmic generator** (`generator_agent.py`): fast and predictable. The ReAct agent falls back to it if it fails to deliver a room.
+- **The Puzzle Generator** (`Mimic_Logic_ReAct_Generator.ipynb`): designs each room, reads the solver's feedback, and revises. If it fails, the **algorithmic generator** (`generator_agent.py`) makes the room instead.
+- **The Puzzle Solver** (`Mimic_Logic_ReAct_Solver.ipynb`): solves each room like a player, one deduction at a time, as a safety net for the generator; and gives players **hints** based on the chests they've marked.
+
+Under both sits the **symbolic solver** (`solver.py`): plain logic, no language model, always right.
 
 ## Files
 
 | File | What it does |
 | --- | --- |
 | `play.py` | **Play the game in the terminal**: generates a room, verifies it, asks for your answer, checks it, and keeps score |
-| `game_log.jsonl` | Created by `play.py`: one line per room played (answer, right or wrong, time taken, level) |
-| `room_bank.py` | A bank of ready-made rooms, one per level, refilled in the background so the game rarely waits for the agent |
-| `mimic_agent.py` | The notebook's agent (Sections 1–4) as an importable module, used by `play.py` and the game |
+| `game_log.jsonl` | Created by `play.py`: one line per room played (answer, right or wrong, time taken, level, chests, mimic positions, hints used, marks) |
+| `logic_settings.py` | The on/off switches for each kind of logic (statement types, patterns, self-statements, traps, quiet rooms, hidden count), saved to `logic_settings.json` |
+| `room_bank.py` | A bank of ready-made rooms: while you solve, it builds the rooms you can reach next, so the game rarely waits for the agent |
 | `Mimic_Logic_ReAct_Generator.ipynb` | The ReAct generator agent: tools, agent, trace, and evaluation, in the same structure as the course's LangChain ReAct tutorial |
-| `puzzle.py` | Rules and instructions text, the statement types, the solver (brute force + step-by-step trace), the answer checker, and a text renderer. Shared by everything. |
+| `mimic_agent.py` | The generator notebook's agent (Sections 1–4) as an importable module, used by `play.py` |
+| `Mimic_Logic_ReAct_Solver.ipynb` | The ReAct solver agent and hint agent: step tools, agents, traces, and evaluation |
+| `solver_agent.py` | The solver notebook's agents (Sections 1–4) as an importable module, used by `play.py` |
+| `puzzle.py` | Rules and instructions text, the statement types and what they mean, design checks (giveaways, repeats), and the text renderer. Shared by everything. |
+| `solver.py` | The **symbolic solvers**: brute force (`solve_all`), step-by-step with a readable trace (`solve_with_trace`), the answer checker, single deduction steps (`one_step`) and the hint analysis (`analyze_marks`, `symbolic_hint`) |
+| `check_mimics.py` | Checks whether some chests are mimics more often than chance (from your game log, or a fresh sample) |
 | `generator_agent.py` | The algorithmic generator and a command-line tool |
-| `offline_model.py` | Optional. A scripted stand-in for the model (not an LLM), to run the notebook without an API key or as a demo backup |
+| `offline_model.py` | Optional. Scripted stand-ins for the models (not LLMs), to run both notebooks and the game without an API key or as a demo backup |
 | `sample_rooms.json` | One sample room for each level, 1 to 5, from the algorithmic generator |
 | `requirements.txt` | The Python packages the notebook needs |
 
@@ -75,8 +82,8 @@ OPENROUTER_API_KEY=sk-or-v1-...
 
 ### Option B: run in Google Colab
 
-1. Upload `Mimic_Logic_ReAct_Generator.ipynb` to Colab.
-2. Open the **Files** panel (📁) and upload `puzzle.py`, `generator_agent.py`, and `offline_model.py` next to it.
+1. Upload `Mimic_Logic_ReAct_Generator.ipynb` (or `Mimic_Logic_ReAct_Solver.ipynb`) to Colab.
+2. Open the **Files** panel (📁) and upload `puzzle.py`, `solver.py`, `generator_agent.py`, `logic_settings.py`, and `offline_model.py` next to it.
 3. Open **Secrets** (🔑), add `OPENROUTER_API_KEY` with your key, and toggle notebook access on.
 4. In Section 2, uncomment the Colab cell that loads the key.
 5. **Runtime → Run all.**
@@ -85,7 +92,7 @@ Colab forgets uploaded files when the session ends, so re-upload the `.py` files
 
 ### Without an API key
 
-In Section 2, set `USE_OFFLINE_MODEL = True`. The notebook then runs end to end with a scripted stand-in instead of the model: useful for checking your setup, or as a backup if the internet fails during a demo. Its rooms are valid but not designed by a model, and the LLM judge is skipped.
+In Section 2, set `USE_OFFLINE_MODEL = True`. Either notebook then runs end to end with scripted stand-ins instead of the model: useful for checking your setup, or as a backup if the internet fails during a demo. Its rooms are valid but not designed by a model, and the LLM judge is skipped.
 
 ## Playing the game
 
@@ -99,31 +106,110 @@ python play.py --trace         # also show the agent's Thought/Action/Observatio
 python play.py --offline       # the agent harness with the scripted stand-in, no key
 python play.py --no-bank       # generate every room on demand (see "Room bank" below)
 python play.py --no-log        # don't write results to game_log.jsonl
+python play.py --no-solver-check   # don't have the Solver Agent solve each room first
 ```
+
+The game opens on a **home screen**:
+
+```
+  1. Continue (level 3, 4/5 correct)
+  2. New game (back to level 1, score reset)
+  3. Logic settings (all logic on)
+  4. Rules
+  5. Quit
+```
+
+Going to the home screen doesn't lose anything: **Continue** picks up at the same level, score and streak, and a room you left with `m` comes back exactly as it was. **New game** (after a confirmation) starts again from the starting level.
 
 Each round, the generator makes a room and the solver checks it has exactly one answer before you see it. The room shows its number and level ("ROOM 3 · Level 2") and how many mimics it holds ("Mimics: 2"). At level 5 the count is hidden ("The mimics have aggressively taken over the hint system to hide their numbers.").
 
-Type the letters of the chests you think are mimics (`B D`). A wrong answer is explained ("You marked B as a Mimic, but its statement ... would be true"), and you can see the solver's step-by-step reasoning. During a room, `r` shows the rules, `s` skips, and `q` quits. Without an API key, `play.py` starts with the algorithmic generator automatically.
+Type the letters of the chests you think are mimics (`B D`). A wrong answer is explained ("You marked 2 mimic(s), but this room has 1", or "You marked B as a Mimic, but its statement ... would be true"), and you can see the solver's reasoning: the Solver Agent's explanation (with the agent) and the symbolic solver's step-by-step trace.
+
+During a room:
+
+| Type | What it does |
+| --- | --- |
+| `B D` | answer: B and D are the mimics |
+| `+A` | mark A as a mimic (you think) |
+| `-B` | mark B as normal (`+A -B` does both) |
+| `?A` | clear A's mark |
+| `h` | a hint (two per room) |
+| `r` | the rules, then the room again (so the question stays on screen) |
+| `s` / `m` | skip the room / go to the home screen (the room, your marks and hints are kept for Continue) |
+
+### Hints
+
+Mark chests as you work them out, then type `h`. The hint reads your marks:
+
+- if one of them clashes with a clue, it steers you back to that clue (without saying which mark is wrong);
+- if they're right so far, it points at the clue that settles a chest next;
+- if nothing settles a chest directly, it suggests something to suppose and test.
+
+**Hint 1** is subtle ("Something in your marks doesn't fit. Take a close look at C's statement."). **Hint 2** is more direct ("Follow your marks through the clues one at a time: you'll reach C's statement, ..., and it stops fitting. One of your marks needs another look."). No hint ever states a chest's kind outright: the hint agent's `give_hint` tool rejects any hint that does ("B is a mimic") and makes it rephrase.
+
+**Using both hints:** a right answer keeps you at the same level instead of moving you up. A wrong answer still moves you down (otherwise hints would be a free way to never drop a level).
+
+With the agent, hints come from the **hint agent** (`solver_agent.py`); with `--fast`, or if the agent fails, from `symbolic_hint` (the same analysis, fixed wording).
+
+### The Solver Agent's check
+
+With the agent (`python play.py` or `--offline`), every room is also solved by the **Solver Agent** before you see it, in the background with the room bank. If it finds a different answer that fits every clue, the room has two answers and is thrown away. The game then says "Verified: this room has exactly one answer, and the Solver Agent solved it independently." `--no-solver-check` turns this off (it roughly doubles the API calls per room, though they are cheap). `--trace` shows both agents' traces. Answering `n` to "Play another?" also goes back to the home screen; Ctrl+C quits. Without an API key, `play.py` starts with the algorithmic generator automatically.
+
+### Logic settings (on/off switches)
+
+**Logic settings** on the home screen lists every kind of logic with a number. Type a number (or several, like `1 15`) to switch them on or off, `a` to switch everything back on, and `b` to go back:
+
+- **Statements:** each of the six chest statements ("Chest X is a mimic", "Exactly one of...", "...next to a mimic", and so on)
+- **Patterns:** each of the five patterns (same row, same column, L shape, diagonal, no two side by side)
+- **Extras:** chests talking about themselves, direction words ("the chest to my right"), varied chest placement (off: chests fill the grid in order), the "I am not a mimic" trap, quiet rooms, and the hidden mimic count at level 5
+
+Levels still decide *when* each kind of logic appears; a switch decides *whether* it can appear at all. Both generators follow the switches, the agent's `check_room` rejects anything switched off, the room bank only hands out rooms that fit (rooms that don't fit are kept in case you switch it back on), and new-level announcements skip anything that's off. The switches are saved to `logic_settings.json`, so they last between games, and each line in `game_log.jsonl` records which switches were off.
+
+Some combinations rule out the usual room for a level. For example, level 1 with "Chest X is a mimic" off has no possible room: three chests, one mimic and only "is not a mimic" always give the answer away. Then the room uses other clue types that are on, or the layout of a higher level, and the game says so ("This room uses a level 2 layout, because your logic settings rule out a level 1 room"). The agent's brief checks this before the agent starts, so no API calls are spent on an impossible brief. At least one of the six chest statements must stay on: patterns alone can't make a room, because every chest would repeat the same few lines.
+
+In code:
+
+```python
+from logic_settings import LogicSettings
+logic = LogicSettings.load()             # everything on if there's no saved file
+logic.set("next_to", False)
+logic.set("pattern:diagonal", False)
+room, trace = generate_room(agent, level=3, show_trace=False, logic=logic)
+room = GeneratorAgent().generate(profile={"level": 3}, logic=logic)
+logic.fits(room)                         # True if the room uses only what's on
+```
 
 ### Progressive difficulty
 
-You start at level 1. **Two right answers in a row move you up a level; two wrong answers in a row move you down** (levels 1 to 5). Anything else keeps you where you are, and a skipped room doesn't count. The score line shows how close you are to the next level. This is a basic version of the adaptive difficulty planned for the Player Tracker.
+You start at level 1. **Each right answer moves you up a level; each wrong answer moves you down one** (levels 1 to 5). A skipped room doesn't count. This is set by `STREAK_TO_MOVE = 1` at the top of `play.py`, which makes testing quick; set it to 2 or 3 for steadier levels (then you need that many right, or wrong, in a row). This is a basic version of the adaptive difficulty planned for the Player Tracker.
+
+The first time you reach a level, the game lists what's new there (for example, at level 3: "If ... is a mimic, then ... is a mimic", "... is next to a mimic", and quiet rooms). The pattern definitions only appear in the rules once patterns are unlocked at level 4.
 
 ### Results log
 
-Every room played is added to `game_log.jsonl`, one JSON line per room: the room id, level, the player's answer, whether it was right, how long it took (seconds), whether it was skipped, and the level afterwards. It is the raw data for playtesting and, later, for the Player Tracker. Add `game_log.jsonl` to `.gitignore` unless you mean to share it.
+Every room played is added to `game_log.jsonl`, one JSON line per room: the room id, level, number of chests, grid, silent chests, the mimics and their positions, the player's answer, whether it was right, how long it took (seconds), whether it was skipped, how many hints were used and the marks at the time, the Solver Agent's verdict, and the level afterwards. It is the raw data for playtesting and, later, for the Player Tracker. Add `game_log.jsonl` (and `logic_settings.json`, each player's own switches) to `.gitignore` unless you mean to share them.
+
+To check that no chest is a mimic more often than chance (the agent used to favour Chest B):
+
+```bash
+python check_mimics.py                 # rooms you've played (game_log.jsonl)
+python check_mimics.py --sample 200    # 200 fresh rooms per level from the algorithmic generator
+python check_mimics.py --sample 20 --agent   # fresh rooms from the agent (uses API credits)
+```
+
+Rooms are grouped by level and number of chests, and a chest is flagged when it is a mimic more than 1.5 times as often as expected.
 
 ### Room bank (why most rooms appear without waiting)
 
-The agent takes about 10–30 seconds to design a room, so the game keeps a **bank** of one finished, verified room per level (`room_bank.py`):
+The agent takes about 10–30 seconds to design a room, so the game keeps a **bank** of finished, verified rooms (`room_bank.py`):
 
-- When a room is ready for your level, you get it straight away, and a background worker starts building replacements while you solve: your level first, then the levels just above and below it (the only places you can go next).
-- Whether the next room is ready depends on how fast you solve: a room you finish in a few seconds may beat its replacement.
-- The bank is saved to `room_bank_agent.json`, so rooms are ready the next time you start the game. On the very first run, the bank fills up in the background (about 5 rooms, a few cents of API use).
+- While you solve a room, a background worker builds the two rooms you can reach next: one for the level a right answer takes you to (harder) and one for the level a wrong answer takes you to (easier). At level 1 that's levels 2 and 1; at level 5, levels 5 and 4. Nothing else is built, so no API credits go on levels you won't reach.
+- Whether the next room is ready depends on how fast you solve: a room you finish in a few seconds may beat it.
+- The bank is saved to `room_bank_agent.json`, and a saved room for any level is used before a new one is built, so rooms left over from last time are ready straight away.
 - Rooms are built **one at a time**: the agent keeps its working state in one shared place (`SESSION`), so two rooms built at once would overwrite each other.
 - Every room is re-verified when it is loaded from the file, and rooms saved under older rules are discarded (each room records `rules_version`). If the agent can't build a room (e.g. no internet), the game uses the algorithmic generator for that room.
 
-`--trace` turns the bank off, so background traces don't print over the game. To start with a fresh bank, delete `room_bank_agent.json`. Add `room_bank_*.json` to `.gitignore`: each player's bank is their own.
+`--trace` turns the bank off, so background traces don't print over the game. To start with a fresh bank, delete `room_bank_agent.json`. Add `room_bank_*.json` to `.gitignore`: each player's bank is their own. With the Solver Agent's check on, each banked room has already been solved independently too.
 
 The game screen can use the same bank:
 
@@ -132,8 +218,9 @@ from room_bank import RoomBank
 from mimic_agent import agent, generate_room
 
 bank = RoomBank(lambda level: generate_room(agent, level=level, show_trace=False)[0])
-bank.start(first=1)          # fill the levels in the background, level 1 and its neighbours first
+bank.want([1])               # build a level 1 room in the background
 room = bank.get(1)           # straight away when a level 1 room is ready
+bank.want([2, 1])            # while the player solves it: the harder and easier next rooms
 ```
 
 ## Running the notebook
@@ -155,29 +242,46 @@ To print the full trace of one evaluation case:
 print_trace(next(r for r in baseline_records if r["id"] == "level5_a")["steps"])
 ```
 
+### The solver notebook (`Mimic_Logic_ReAct_Solver.ipynb`)
+
+| Section | What it does | Time |
+| --- | --- | --- |
+| 1–2 | Imports, API key, models (temperature 0 for solving, 0.5 for hints) | seconds |
+| 3 | The step tools and hint tools, each tried directly | seconds |
+| 4 | Builds the solver agent and the hint agent: `@tool` wrappers, prompts, guardrails | seconds |
+| 5 | Solves a level 3 room with the full trace, then gives hints with no marks and with a wrong mark | about 30 s |
+| 6 | Evaluates solving (10 rooms, levels 1–5) and hints (4 rooms × 3 situations × 2 hints) | a few minutes |
+| 7 | Ideas for improving the agents | — |
+
 ## Using the generator in the game
 
 Import the agent from `mimic_agent.py` (the same code as notebook Sections 1–4):
 
 ```python
 from mimic_agent import agent, generate_room
-from puzzle import render, check_answer, solve_with_trace
+from solver_agent import solve_room, get_hint
+from puzzle import render
+from solver import check_answer, solve_with_trace
 
 room, trace = generate_room(agent, level=3, show_trace=False)   # levels 1 to 5
+# add logic=LogicSettings.load() to follow the player's on/off switches
 
 print(render(room))                              # the room as text
 room["solution"]                                 # {"A": "normal", "B": "mimic", ...}
+solve_room(room, show_trace=False)["verdict"]    # "agrees" (or "room_rejected": two answers)
+get_hint(room, {"A": "mimic"}, number=1)         # (hint text, "agent" or "fallback", trace)
 check_answer(room, player_answer)                # (False, "You marked A as a Mimic, but ...")
 solve_with_trace(room)["trace"]                  # the solver's step-by-step reasoning
 ```
 
-`play.py` is a complete example of this loop. `generate_room` always returns a valid room. If the agent fails to deliver one, it falls back to the algorithmic generator and records `"source": "fallback"` in `room["meta"]`.
+`play.py` is a complete example of this loop (including marks and hints). `generate_room` always returns a valid room. If the agent fails to deliver one, it falls back to the algorithmic generator and records `"source": "fallback"` in `room["meta"]`.
 
 ## Troubleshooting
 
 | Problem | Fix |
 | --- | --- |
-| Changed the agent in the notebook, but `play.py` behaves the old way | `mimic_agent.py` is a copy of notebook Sections 1–4. Make the same change there. |
+| Changed an agent in a notebook, but `play.py` behaves the old way | `mimic_agent.py` and `solver_agent.py` are copies of Sections 1–4 of the generator and solver notebooks. Make the same change there. |
+| `ImportError: cannot import name 'solve_all' from 'puzzle'` | The solvers moved to `solver.py`. Import them from there (`from solver import solve_all`), and restart the notebook kernel. |
 | `play.py` crashes with "No module named 'dotenv'" when you click Run | VS Code is using the wrong Python. Run `.venv\Scripts\activate`, then `python play.py`, or pick the `.venv` interpreter (**Python: Select Interpreter**). |
 | `ModuleNotFoundError: No module named 'puzzle'` | The `.py` files aren't in the same folder as the notebook, or VS Code opened a different folder. |
 | `ModuleNotFoundError: No module named 'langchain'` | The notebook is using the wrong kernel. Select the `.venv` one. |
@@ -193,8 +297,8 @@ The model designs each room; the solver keeps it honest.
 
 | Tool | What it does |
 | --- | --- |
-| `get_design_brief` | A random design brief for the chosen level: grid, chests, mimics, allowed statement types, silent chests, target difficulty, and a creative twist |
-| `check_room` | Validates a draft and reports: format errors; statements that break the intended answer, with **suggested fixes**; duplicate and giveaway statements (`design_problems`); mismatches with the brief; how many answers the room has (with competing answers if ambiguous, and **tested changes** that make it uniquely solvable); and difficulty against the brief |
+| `get_design_brief` | A random design brief for the chosen level: grid, where each chest goes (random cells, so rooms get gaps, corners and different shapes), which chests are the mimics (picked in code, so every chest is equally likely), allowed statement types, silent chests (sometimes a quiet room or a trap), target difficulty, and a creative twist |
+| `check_room` | Validates a draft and reports: format errors; statements that break the intended answer, with **suggested fixes**; duplicate and giveaway statements (`design_problems`); mismatches with the brief; how many answers the room has (with competing answers if ambiguous, and **tested changes** that make it uniquely solvable); and difficulty against the brief (with tested changes that hit the target when a unique room is too easy or too hard) |
 | `statement_options` | Suggests valid statements for a chest when the model is stuck |
 | `submit_room` | Delivers the room, only if the solver confirmed exactly one answer |
 
@@ -209,15 +313,36 @@ Guardrails (LangChain middleware):
 
 Each one came from a failure found in a trace during evaluation; the notebook explains each next to its code.
 
+## How the Solver Agent works
+
+The Solver Agent gets the room as the player sees it (never the answer) and the steps a player takes, not a one-shot "solve" tool:
+
+| Tool | What it does |
+| --- | --- |
+| `get_room` | The room as the player sees it: grid, chests and their neighbours, statements, silent chests, mimic count, rules |
+| `check_statement` | One statement under some assumptions: true, false or not settled yet, and which kinds its speaker can be |
+| `assume` | **One round** of deductions from the assumptions (and any contradiction). The agent adds the new facts and calls again; when nothing new follows, it has to suppose something |
+| `count_remaining` | Mimics found, chests left, mimics still needed |
+| `verify` | Whether a complete answer fits every clue (not whether it's the only one) |
+| `submit_answer` | The answer, with a short explanation for the player |
+
+`solve_room(room)` returns a verdict: `agrees` (found the room's answer), `room_rejected` (found a *different* answer that fits every clue: the room has two answers), `solver_wrong` (its answer breaks a clue: a reasoning slip), or `no_answer` (ran out of budget). Only `room_rejected` stops a room from being shown, since the symbolic check has already proved the room has one answer. In testing on rooms with a clue removed (so they had two answers), the Solver Agent caught the problem whenever it landed on the answer the room hadn't stored: about 60% of the time, since one solve finds one answer. The symbolic check catches every case; the agent is a second, independent check.
+
+The **hint agent** shares the reading tools and adds `analyze_marks` (the symbolic solver's reading of the player's marks: a clashing clue, the next step, or a supposition to test, plus private notes on which marks are wrong) and `give_hint` (rejects hints that state a chest's kind or say which mark is wrong). Same guardrails as the generator (one tool call at a time, keep going until done, call limits, retries).
+
+The solver notebook's Section 6 evaluates both: solving rooms from every level (solved, budget, step-by-step reasoning, explained) and hints in three situations (no marks, right marks, a wrong mark: delivered, no giveaway, on target, hint 2 differs from hint 1).
+
 ### Agent levels
 
 | Level | Grid | Chests | Statement types | Mimic count | Silent chests | Target difficulty |
 | --- | --- | --- | --- | --- | --- | --- |
-| 1 | 2x2 | 3 | direct only | shown | 0 | 1–2 |
+| 1 | 2x2 | 3 | direct only | shown | 1 | 1–2 |
 | 2 | 2x2 or 2x3 | 4 | + either-one, same kind | shown | 0 | 2–3 |
-| 3 | 2x3 or 3x2 | 4–5 | + if-then | shown | 0–1 | 2–4 |
-| 4 | 3x3 or 2x3 | 5–6 | + pattern | shown | 0–1 | 3–5 |
+| 3 | 2x3 or 3x2 | 4–5 | + if-then, next to, self-statements | shown | 0–1 (quiet room: all but 2) | 2–4 |
+| 4 | 3x3 or 2x3 | 5–6 | + pattern | shown | 0–1 (quiet room: all but 2) | 3–5 |
 | 5 | 3x3 | 5–7 | all | hidden | 1 | 4–5 |
+
+Level 1 has a silent chest because three chests can't all speak without a giveaway (checked by brute force). From level 3, a **quiet room** (20% of the time) has only two chests speaking, and the mimic count does the rest. A **trap** (30% of the time, when a chest is silent) has one silent chest say "I am not a mimic." Every chest would say that, so it tells you nothing; it counts as silent.
 
 ## Algorithmic generator
 
@@ -233,7 +358,7 @@ python generator_agent.py --count 10 --json rooms.json
 How it works:
 
 1. **Decide:** turns a level (1–5) into settings: grid size, chest count, statement types, whether the mimic count is shown, and silent chests.
-2. **Build:** picks a hidden answer first, then gives each chest a statement that is true if it's Normal and false if it's a Mimic. Statements about a neighbor use direction words ("the chest to my right").
+2. **Build:** places the chests in random cells, picks a hidden answer, then gives each chest a statement that is true if it's Normal and false if it's a Mimic. Statements about a neighbor use direction words ("the chest to my right").
 3. **Verify:** the brute-force solver checks every assignment and confirms that exactly one fits.
 4. **Revise:** if two answers fit, it rewrites the statement of a chest the answers disagree on and checks again, instead of starting over.
 5. **Tag:** records the statement types used (`meta.skills`), solver metrics, and a 1–5 difficulty score.
@@ -242,7 +367,8 @@ From code:
 
 ```python
 from generator_agent import GeneratorAgent
-from puzzle import render, check_answer, solve_with_trace
+from puzzle import render
+from solver import solve_with_trace
 
 gen = GeneratorAgent(seed=42)
 room = gen.generate(profile={"level": 3})
@@ -254,10 +380,10 @@ Its levels are slightly different from the agent's:
 
 | Level | Grid | Chests | Statement types | Mimic count | Silent chests |
 | --- | --- | --- | --- | --- | --- |
-| 1 | 2x2 | 3 | direct only | shown | 0 |
+| 1 | 2x2 | 3 | direct only | shown | 1 |
 | 2 | 2x2 | 4 | + either-one, same kind | shown | 0 |
-| 3 | 2x3 | 5 | + if-then | shown | 0 |
-| 4 | 3x3 | 5 | + pattern | shown | 1 |
+| 3 | 2x3 | 5 | + if-then, next to, self-statements | shown | 0 (quiet room: 3) |
+| 4 | 3x3 | 5 | + pattern | shown | 1 (quiet room: 3) |
 | 5 | 3x3 | 6 | all | hidden | 1 |
 
 ## Statement types
@@ -269,7 +395,10 @@ Its levels are slightly different from the agent's:
 | `either_one` | Exactly one of Chest X and Chest Y is a mimic. |
 | `if_then` | If Chest X is a mimic, then Chest Y is a mimic. |
 | `same_kind` | Chest X and Chest Y are the same kind. |
+| `next_to` | Chest X is next to a mimic. (directly left, right, above or below) |
 | `pattern` | All the mimics are in the same row / column, form an L shape, fill a diagonal line, or no two mimics are next to each other. |
+
+From level 3, chests can talk about themselves in two ways: "If I am a mimic, then Chest C is a mimic" and "I am next to a mimic". Other self-statements are never used because they give a chest away whichever kind the speaker is: "Exactly one of Chest C and me is a mimic" always makes C a mimic, "Chest C and I are the same kind" always makes C Normal, and "If Chest C is a mimic, then I am a mimic" can only come from a Normal chest. No chest ever says "I am a mimic" (neither kind could), and "I am not a mimic" only appears as the trap.
 
 What the patterns mean exactly (these are also shown to players with the rules):
 
@@ -281,9 +410,12 @@ What the patterns mean exactly (these are also shown to players with the rules):
 ### What every room avoids
 
 - **Duplicate statements:** no two chests say the same thing ("A and B are the same kind" counts as the same as "B and A are the same kind").
-- **Giveaways:** statements the mimic count settles on its own, such as "The mimics fill a diagonal line" when the room has 1 mimic (always false, so the speaker is obviously a Mimic).
+- **Giveaways:** statements that settle a chest they name on their own, whichever kind the speaker is: ones the mimic count makes always true or always false (e.g. "The mimics fill a diagonal line" when the room has 1 mimic), ones only one kind of chest could say (e.g. "Chest B is not a mimic" when there is 1 mimic: a Mimic saying it would make B a mimic too), and ones that settle another chest either way (e.g. "Exactly one of Chest C and me is a mimic" makes C a mimic).
+- **More than one trap:** at most one chest says "I am not a mimic."
 
 Both generators avoid these, and the agent's `check_room` reports them as `design_problems`. The evaluation's **design** column checks them.
+
+- **Repeated words:** no two chests say the exact same words, even when they mean different things ("I am next to a mimic" from two chests, or "The chest to my right is a mimic" from two chests): it reads like a repeat.
 
 ### Room format
 
