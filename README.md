@@ -1,13 +1,14 @@
-# Mimic Logic: Puzzle Generator and Solver
+# Mimic Logic: Puzzle Generator, Solver and Player Tracker
 
-Generates grid-based Mimic Logic rooms with the basic rules (Normal chests tell the truth, Mimics lie), solves them, and gives players hints. Every room is checked by the symbolic solver and has exactly one answer.
+Generates grid-based Mimic Logic rooms with the basic rules (Normal chests tell the truth, Mimics lie), solves them, gives players hints, and adapts to how each player plays. Every room is checked by the symbolic solver and has exactly one answer.
 
-Two agents, both built with LangChain's `create_agent` on `openai/gpt-4.1-mini` through OpenRouter:
+Three agents, all built with LangChain's `create_agent` on `openai/gpt-4.1-mini` through OpenRouter:
 
 - **The Puzzle Generator** (`Mimic_Logic_ReAct_Generator.ipynb`): designs each room, reads the solver's feedback, and revises. If it fails, the **algorithmic generator** (`generator_agent.py`) makes the room instead.
 - **The Puzzle Solver** (`Mimic_Logic_ReAct_Solver.ipynb`): solves each room like a player, one deduction at a time, as a safety net for the generator; and gives players **hints** based on the chests they've marked.
+- **The Player Tracker** (`Mimic_Logic_ReAct_Tracker.ipynb`): after each room, decides the level move and tunes the next rooms (statement types to practise, a step easier or harder) from how the player solved: right or wrong, hints, time, and which statements their wrong answers broke.
 
-Under both sits the **symbolic solver** (`solver.py`): plain logic, no language model, always right.
+Under them sit plain-Python cores, no language model: the **symbolic solver** (`solver.py`, always right) and the tracker's built-in rules (`player_tracker.py`). Every agent falls back to these if it fails.
 
 ## Files
 
@@ -21,6 +22,9 @@ Under both sits the **symbolic solver** (`solver.py`): plain logic, no language 
 | `mimic_agent.py` | The generator notebook's agent (Sections 1–4) as an importable module, used by `play.py` |
 | `Mimic_Logic_ReAct_Solver.ipynb` | The ReAct solver agent and hint agent: step tools, agents, traces, and evaluation |
 | `solver_agent.py` | The solver notebook's agents (Sections 1–4) as an importable module, used by `play.py` |
+| `Mimic_Logic_ReAct_Tracker.ipynb` | The ReAct Player Tracker agent: tools, agent, trace, and evaluation with simulated players |
+| `tracker_agent.py` | The tracker notebook's agent (Sections 1–4) as an importable module, used by `play.py` |
+| `player_tracker.py` | The Player Tracker's core: room scores, skill per statement type, level rules, plan checks, and simulated players for testing |
 | `puzzle.py` | Rules and instructions text, the statement types and what they mean, design checks (giveaways, repeats), and the text renderer. Shared by everything. |
 | `solver.py` | The **symbolic solvers**: brute force (`solve_all`), step-by-step with a readable trace (`solve_with_trace`), the answer checker, single deduction steps (`one_step`) and the hint analysis (`analyze_marks`, `symbolic_hint`) |
 | `check_mimics.py` | Checks whether some chests are mimics more often than chance (from your game log, or a fresh sample) |
@@ -83,7 +87,7 @@ OPENROUTER_API_KEY=sk-or-v1-...
 ### Option B: run in Google Colab
 
 1. Upload `Mimic_Logic_ReAct_Generator.ipynb` (or `Mimic_Logic_ReAct_Solver.ipynb`) to Colab.
-2. Open the **Files** panel (📁) and upload `puzzle.py`, `solver.py`, `generator_agent.py`, `logic_settings.py`, and `offline_model.py` next to it.
+2. Open the **Files** panel (📁) and upload `puzzle.py`, `solver.py`, `generator_agent.py`, `logic_settings.py`, `player_tracker.py`, and `offline_model.py` next to it.
 3. Open **Secrets** (🔑), add `OPENROUTER_API_KEY` with your key, and toggle notebook access on.
 4. In Section 2, uncomment the Colab cell that loads the key.
 5. **Runtime → Run all.**
@@ -162,6 +166,7 @@ With the agent (`python play.py` or `--offline`), every room is also solved by t
 - **Statements:** each of the six chest statements ("Chest X is a mimic", "Exactly one of...", "...next to a mimic", and so on)
 - **Patterns:** each of the five patterns (same row, same column, L shape, diagonal, no two side by side)
 - **Extras:** chests talking about themselves, direction words ("the chest to my right"), varied chest placement (off: chests fill the grid in order), the "I am not a mimic" trap, quiet rooms, and the hidden mimic count at level 5
+- **Game:** the Player Tracker (off: one right answer moves you up a level, one wrong answer moves you down)
 
 Levels still decide *when* each kind of logic appears; a switch decides *whether* it can appear at all. Both generators follow the switches, the agent's `check_room` rejects anything switched off, the room bank only hands out rooms that fit (rooms that don't fit are kept in case you switch it back on), and new-level announcements skip anything that's off. The switches are saved to `logic_settings.json`, so they last between games, and each line in `game_log.jsonl` records which switches were off.
 
@@ -179,15 +184,25 @@ room = GeneratorAgent().generate(profile={"level": 3}, logic=logic)
 logic.fits(room)                         # True if the room uses only what's on
 ```
 
-### Progressive difficulty
+### Progressive difficulty: the Player Tracker
 
-You start at level 1. **Each right answer moves you up a level; each wrong answer moves you down one** (levels 1 to 5). A skipped room doesn't count. This is set by `STREAK_TO_MOVE = 1` at the top of `play.py`, which makes testing quick; set it to 2 or 3 for steadier levels (then you need that many right, or wrong, in a row). This is a basic version of the adaptive difficulty planned for the Player Tracker.
+You start at level 1 (or `--level`). After each room the **Player Tracker** decides what comes next:
+
+- **The level move.** A clean, quick solve moves you up straight away; otherwise you move up once your rooms at the level average well (a clean solve counts 1, one hint 0.75, both hints 0.5, wrong 0, a little more or less for speed). Two misses in your last three rooms at a level move you down; one miss after good rooms doesn't. A right answer with both hints never moves you up.
+- **Practice.** When your wrong answers keep breaking statements of one type (the solver checks which statements your answer can't fit), the next rooms include more of that type, and the game tells you: "The next rooms include more "If ... then ..." clues, to practise them."
+- **A step easier or harder** inside the level, after a rough patch or when you're cruising.
+
+With the agent, the **Tracker Agent** makes these decisions, using the same numbers through its tools; its plans are checked against the rules above, and the built-in rules decide if it fails. It plans while you read your result, so there is rarely a wait. With `--fast`, the built-in rules decide. Long-term skills (per statement type) also come from earlier games in `game_log.jsonl`; levels start fresh each game.
+
+Switch the tracker off in **Logic settings → Game** to go back to the simple rule: each right answer moves you up, each wrong answer moves you down (`STREAK_TO_MOVE = 1` at the top of `play.py`; set it to 2 or 3 to need that many in a row).
+
+In tests with simulated players (the tracker notebook, Section 6), levels changed about half as often as with the simple rule and settled near each player's real skill, and a weak statement type was found about 3 times in 4.
 
 The first time you reach a level, the game lists what's new there (for example, at level 3: "If ... is a mimic, then ... is a mimic", "... is next to a mimic", and quiet rooms). The pattern definitions only appear in the rules once patterns are unlocked at level 4.
 
 ### Results log
 
-Every room played is added to `game_log.jsonl`, one JSON line per room: the room id, level, number of chests, grid, silent chests, the mimics and their positions, the player's answer, whether it was right, how long it took (seconds), whether it was skipped, how many hints were used and the marks at the time, the Solver Agent's verdict, and the level afterwards. It is the raw data for playtesting and, later, for the Player Tracker. Add `game_log.jsonl` (and `logic_settings.json`, each player's own switches) to `.gitignore` unless you mean to share them.
+Every room played is added to `game_log.jsonl`, one JSON line per room: the room id, level, number of chests, grid, silent chests, the mimics and their positions, the player's answer, whether it was right, how long it took (seconds), whether it was skipped, how many hints were used and the marks at the time, the statement types a wrong answer broke (`misread_types`), the Solver Agent's verdict, the level afterwards, and the Player Tracker's plan (`tracker`: who decided, the move, focus types, difficulty shift, reasons). It is the raw data for playtesting and the Player Tracker. Add `game_log.jsonl` (and `logic_settings.json`, each player's own switches) to `.gitignore` unless you mean to share them.
 
 To check that no chest is a mimic more often than chance (the agent used to favour Chest B):
 
@@ -203,7 +218,8 @@ Rooms are grouped by level and number of chests, and a chest is flagged when it 
 
 The agent takes about 10–30 seconds to design a room, so the game keeps a **bank** of finished, verified rooms (`room_bank.py`):
 
-- While you solve a room, a background worker builds the two rooms you can reach next: one for the level a right answer takes you to (harder) and one for the level a wrong answer takes you to (easier). At level 1 that's levels 2 and 1; at level 5, levels 5 and 4. Nothing else is built, so no API credits go on levels you won't reach.
+- While you solve a room, a background worker builds the rooms you can reach next. With the Player Tracker that's up to three (stay, up, down, in that order, since staying can follow any answer); with the simple rule, two (the levels a right and a wrong answer take you to). Nothing else is built, so no API credits go on levels you won't reach, and leftover rooms are kept for later.
+- Rooms are built with the tracker's current plan (focus types, difficulty), so a room built ahead may not reflect a plan made after it.
 - Whether the next room is ready depends on how fast you solve: a room you finish in a few seconds may beat it.
 - The bank is saved to `room_bank_agent.json`, and a saved room for any level is used before a new one is built, so rooms left over from last time are ready straight away.
 - Rooms are built **one at a time**: the agent keeps its working state in one shared place (`SESSION`), so two rooms built at once would overwrite each other.
@@ -253,6 +269,17 @@ print_trace(next(r for r in baseline_records if r["id"] == "level5_a")["steps"])
 | 6 | Evaluates solving (10 rooms, levels 1–5) and hints (4 rooms × 3 situations × 2 hints) | a few minutes |
 | 7 | Ideas for improving the agents | — |
 
+### The tracker notebook (`Mimic_Logic_ReAct_Tracker.ipynb`)
+
+| Section | What it does | Time |
+| --- | --- | --- |
+| 1–2 | Imports, API key, model (temperature 0.2) | seconds |
+| 3 | The tools: player summary (with the built-in plan as a reference), recent rooms, level guide, `propose_plan` (checked against the rules) | seconds |
+| 4 | Builds the agent: `@tool` wrappers, prompt, guardrails, `plan_next` | seconds |
+| 5 | A simulated player who misreads if-then statements plays 8 rooms; the agent plans the next, with the full trace | seconds |
+| 6 | Evaluates the agent with 5 simulated players × 10 rooms (valid plans, level settles near real skill, steady, finds the weak type, agreement with the built-in plan), and compares with the simple rule | a few minutes |
+| 7 | Ideas for improving the agent | — |
+
 ## Using the generator in the game
 
 Import the agent from `mimic_agent.py` (the same code as notebook Sections 1–4):
@@ -270,6 +297,15 @@ print(render(room))                              # the room as text
 room["solution"]                                 # {"A": "normal", "B": "mimic", ...}
 solve_room(room, show_trace=False)["verdict"]    # "agrees" (or "room_rejected": two answers)
 get_hint(room, {"A": "mimic"}, number=1)         # (hint text, "agent" or "fallback", trace)
+
+from player_tracker import PlayerTracker
+from tracker_agent import plan_next
+tracker = PlayerTracker(level=3)
+tracker.add(entry)                               # a game-log entry for the room just played
+plan = plan_next(tracker)                        # move, level, focus_types, difficulty_shift, message
+room, trace = generate_room(agent, level=plan.level, show_trace=False,
+                            plan={"focus_types": plan.focus_types,
+                                  "difficulty_shift": plan.difficulty_shift})
 check_answer(room, player_answer)                # (False, "You marked A as a Mimic, but ...")
 solve_with_trace(room)["trace"]                  # the solver's step-by-step reasoning
 ```
@@ -280,7 +316,7 @@ solve_with_trace(room)["trace"]                  # the solver's step-by-step rea
 
 | Problem | Fix |
 | --- | --- |
-| Changed an agent in a notebook, but `play.py` behaves the old way | `mimic_agent.py` and `solver_agent.py` are copies of Sections 1–4 of the generator and solver notebooks. Make the same change there. |
+| Changed an agent in a notebook, but `play.py` behaves the old way | `mimic_agent.py`, `solver_agent.py` and `tracker_agent.py` are copies of Sections 1–4 of the generator, solver and tracker notebooks. Make the same change there. |
 | `ImportError: cannot import name 'solve_all' from 'puzzle'` | The solvers moved to `solver.py`. Import them from there (`from solver import solve_all`), and restart the notebook kernel. |
 | `play.py` crashes with "No module named 'dotenv'" when you click Run | VS Code is using the wrong Python. Run `.venv\Scripts\activate`, then `python play.py`, or pick the `.venv` interpreter (**Python: Select Interpreter**). |
 | `ModuleNotFoundError: No module named 'puzzle'` | The `.py` files aren't in the same folder as the notebook, or VS Code opened a different folder. |
@@ -312,6 +348,19 @@ Guardrails (LangChain middleware):
 | `ToolRetryMiddleware` | Retries a tool that raises an exception |
 
 Each one came from a failure found in a trace during evaluation; the notebook explains each next to its code.
+
+## How the Player Tracker works
+
+| Tool | What it does |
+| --- | --- |
+| `get_player_summary` | Level, recent accuracy and room scores, hints per room, speed, this level's rooms, skill per statement type, the last room, and the **built-in plan** with its reasons (a reference, not an order) |
+| `get_recent_rooms` | The last few rooms in detail: right or wrong, hints, time vs. expected, statement types, which types a wrong answer broke |
+| `get_level_guide` | What each level unlocks, its usual target difficulty, and the rules a plan must follow |
+| `propose_plan` | The decision: move (up / stay / down), up to two focus types, a difficulty shift (-1 / 0 / +1), a message to the player, and reasons. Checked by `PlayerTracker.check_plan`: one level at a time; up only after a right answer without both hints; down only after a wrong answer; focus only on unlocked, switched-on types; shifts only when staying; a short message. A rejected plan comes back with the problems |
+
+What it measures, per statement type: how often it appeared, the average room score, **vs. usual** (how the player does in rooms with that type compared with other rooms at the same level and difficulty, so a type that only appears at hard levels isn't blamed for the level), and **misread** (how often a wrong answer broke a statement of that type: the main signal, since rooms mix 4–6 types and right/wrong alone can't say which one tripped the player).
+
+The plan goes to the generators: the agent's brief gets `focus_types` (soft: `check_room` adds a `focus_note` if none is used) and a shifted `target_difficulty`; the algorithmic generator leans on the focus types and makes a few candidate rooms, keeping the one closest to the target difficulty.
 
 ## How the Solver Agent works
 

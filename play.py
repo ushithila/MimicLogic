@@ -7,8 +7,9 @@ Each round:
      Solver Agent solves it independently as a safety net,
   3. you can mark chests as you think (+A mimic, -A normal) and ask for up to two hints,
   4. you name the mimics, and your answer is checked (and explained if it's wrong),
-  5. a right answer moves you up a level, a wrong one moves you down a level
-     (a right answer after both hints keeps you where you are).
+  5. the Player Tracker decides the next level from how you solved (right or wrong,
+     hints, time) and tunes the next rooms to what you find hard; with its switch off
+     in Logic settings, one right answer moves you up and one wrong answer moves you down.
 
 The game opens on a home screen: play, change which kinds of logic appear (saved to
 logic_settings.json), read the rules, or quit.
@@ -39,7 +40,8 @@ import uuid
 
 from logic_settings import SWITCHES, LogicSettings
 from puzzle import LEVEL_UNLOCKS, count_silent, render, rules_text
-from solver import check_answer, solve_all, solve_with_trace, symbolic_hint
+from player_tracker import PlayerTracker
+from solver import check_answer, misread_types, solve_all, solve_with_trace, symbolic_hint
 from room_bank import RoomBank
 
 MAX_GENERATION_TRIES = 3
@@ -56,26 +58,48 @@ def symbolic_hints(room, marks, number, previous=None):
     return symbolic_hint(room, marks, number), "symbolic"
 
 
-def make_generator(mode: str, show_trace: bool, logic: LogicSettings, solver_check: bool = True):
-    """Return (name, function level -> room, hint function). Rooms follow the logic
-    switches; the switches are read each time, so menu changes apply straight away.
-    With the agent, each room is also solved by the Solver Agent (unless solver_check is
-    off) and hints come from the hint agent; with --fast, hints are symbolic."""
+def plan_for(plan_ref: dict, level: int) -> dict:
+    """The Player Tracker's current plan, as generator settings for a room at `level`:
+    the focus types always, the difficulty shift only for the plan's own level (rooms
+    built ahead for other levels start at their usual difficulty)."""
+    plan = plan_ref.get("plan")
+    if plan is None:
+        return {}
+    out = {"focus_types": plan.focus_types}
+    if level == plan.level and plan.difficulty_shift:
+        out["difficulty_shift"] = plan.difficulty_shift
+        out["target_difficulty"] = list(plan.target_difficulty())
+    return out
+
+
+def make_generator(mode: str, show_trace: bool, logic: LogicSettings, solver_check: bool = True,
+                   plan_ref: dict | None = None):
+    """Return (name, function level -> room, hint function, tracker planner or None).
+    Rooms follow the logic switches and the Player Tracker's current plan (plan_ref
+    holds it; both are read each time a room is built). With the agent, each room is
+    also solved by the Solver Agent (unless solver_check is off), hints come from the
+    hint agent and plans from the Tracker Agent; with --fast, all three are symbolic."""
+    plan_ref = plan_ref if plan_ref is not None else {}
     if mode == "fast":
         from generator_agent import GeneratorAgent
         gen = GeneratorAgent()
-        return ("algorithmic generator",
-                lambda level: gen.generate(profile={"level": level}, logic=logic),
-                symbolic_hints)
+
+        def fast(level):
+            p = plan_for(plan_ref, level)
+            return gen.generate(profile={"level": level, "focus_types": p.get("focus_types"),
+                                         "target_difficulty": p.get("target_difficulty")},
+                                logic=logic)
+        return "algorithmic generator", fast, symbolic_hints, None
 
     if mode == "offline":
         os.environ["MIMIC_OFFLINE"] = "1"
     try:
         import mimic_agent
         import solver_agent
+        import tracker_agent
     except RuntimeError as e:          # no API key
         print(f"\n{e}\nStarting with the algorithmic generator instead (or use --offline).\n")
-        return make_generator("fast", show_trace, logic)
+        return make_generator("fast", show_trace, logic, plan_ref=plan_ref)
     except ImportError as e:           # packages not installed
         print(f"\nCould not load the agent ({e}).\n"
               "Run `pip install -r requirements.txt`, or use --fast.\n")
@@ -84,8 +108,11 @@ def make_generator(mode: str, show_trace: bool, logic: LogicSettings, solver_che
     name = "offline stand-in" if mode == "offline" else f"ReAct agent ({mimic_agent.MODEL})"
 
     def generate(level):
+        p = plan_for(plan_ref, level)
         room, _ = mimic_agent.generate_room(mimic_agent.agent, level=level,
-                                            show_trace=show_trace, logic=logic)
+                                            show_trace=show_trace, logic=logic,
+                                            plan={k: p[k] for k in ("focus_types", "difficulty_shift")
+                                                  if k in p} or None)
         if solver_check:
             if show_trace:
                 print("\n--- The Solver Agent checks the room ---")
@@ -102,7 +129,12 @@ def make_generator(mode: str, show_trace: bool, logic: LogicSettings, solver_che
                                                 show_trace=show_trace)
         return hint, "Solver Agent" if source == "agent" else "symbolic"
 
-    return name, generate, hints
+    def planner(tracker):
+        if show_trace:
+            print("\n--- The Player Tracker plans the next room ---")
+        return tracker_agent.plan_next(tracker, show_trace=show_trace)
+
+    return name, generate, hints, planner
 
 
 def new_room(generate, level: int) -> dict:
@@ -191,6 +223,91 @@ class Progression:
         if left == 1:
             return f"next right answer reaches level {self.level + 1}"
         return f"{left} more right answers in a row to reach level {self.level + 1}"
+
+
+class Coach:
+    """Decides levels and how the next rooms are tuned. With the 'Player Tracker' switch
+    on (the default), the Player Tracker does it: the Tracker Agent with the agent, or the
+    tracker's built-in rules with --fast or if the agent fails. With the switch off, the
+    simple rule: one right answer moves you up, one wrong answer moves you down.
+
+    The Tracker Agent plans in the background while the player reads their result:
+    begin() starts it, finish() waits for it and returns the message to show."""
+
+    def __init__(self, level: int, logic: LogicSettings, planner=None,
+                 plan_ref: dict | None = None, history: str | None = None):
+        self.logic = logic
+        self.simple = Progression(level)
+        self.tracker = PlayerTracker(level, allowed_types=logic.statement_types)
+        if history:
+            self.tracker.load_history(history)        # long-term skills from earlier games
+        self.planner = planner
+        self.plan_ref = plan_ref if plan_ref is not None else {}
+        self.plan_ref["plan"] = None
+        self.highest = level
+        self._thread = None
+        self._result = None
+
+    @property
+    def on(self) -> bool:
+        return self.logic.on.get("tracker", True)
+
+    @property
+    def level(self) -> int:
+        return self.tracker.level
+
+    def next_levels(self, both_hints: bool = False) -> list[int]:
+        """Levels the next room could be at, for the room bank to build ahead."""
+        if self.on:
+            return self.tracker.possible_levels()
+        return self.simple.next_levels(both_hints)
+
+    def begin(self, entry: dict, both_hints: bool):
+        """Record a room and start deciding what's next."""
+        if not self.on:
+            change = self.simple.record(entry["correct"], both_hints)
+            self.tracker.add(entry)
+            self.tracker.level = self.simple.level
+            self.tracker.plan.level = self.simple.level
+            self._result = (change, None)
+            return
+        self.tracker.add(entry)
+        if self.planner is None:
+            plan = self.tracker.decide(entry)
+            self.tracker.apply(plan)
+            self._result = (plan.message, plan)
+            return
+
+        def work():
+            try:
+                plan = self.planner(self.tracker)
+            except Exception:                       # never let planning stop the game
+                plan = self.tracker.decide(entry)
+                self.tracker.apply(plan)
+            self._result = (plan.message, plan)
+        import threading
+        self._thread = threading.Thread(target=work, daemon=True)
+        self._thread.start()
+
+    def finish(self) -> tuple[str | None, object]:
+        """Wait for the decision; returns (message, plan or None)."""
+        if self._thread is not None:
+            if self._thread.is_alive():
+                print("\n  The Player Tracker is planning your next room...")
+            self._thread.join()
+            self._thread = None
+        message, plan = self._result or (None, None)
+        self._result = None
+        if plan is not None:
+            self.plan_ref["plan"] = plan
+        self.simple.level = self.level             # keep both in step
+        self.highest = max(self.highest, self.level)
+        return message, plan
+
+    def progress(self) -> str:
+        if self.on:
+            return "Player Tracker"
+        return self.simple.progress()
 
 
 # --------------------------------------------------------------------------
@@ -400,9 +517,9 @@ class GameState:
     """Everything that should survive a trip to the home screen: level, score, streak,
     which levels have been announced, and a room left unanswered."""
 
-    def __init__(self, level: int):
+    def __init__(self, level: int, coach: "Coach"):
         self.start_level = level
-        self.prog = Progression(level)
+        self.coach = coach
         self.unlocked: set = set()
         self.rooms = self.played = self.correct = self.streak = self.best_streak = 0
         self.pending = None                     # RoomTurn left with m, shown again
@@ -422,7 +539,7 @@ def home_screen(name: str, logic: LogicSettings, state: GameState) -> str:
     print("=" * 60)
     print(f"Rooms are made by the {name}.")
     if state.started:
-        print(f"\n  1. Continue (level {state.prog.level}, {state.score()})")
+        print(f"\n  1. Continue (level {state.coach.level}, {state.score()})")
         print(f"  2. New game (back to level {state.start_level}, score reset)")
     else:
         print(f"\n  1. Play (start at level {state.start_level})")
@@ -451,23 +568,27 @@ def run(state: GameState, bank, generate, slow: bool, log: GameLog, logic: Logic
         hint_fn=symbolic_hints):
     """Play rooms until the player goes back to the home screen. Progress is kept in
     `state`, so Continue picks up at the same level, score and streak."""
-    prog = state.prog
-    if not state.started:
+    coach = state.coach
+    if not state.started and coach.on:
+        print(f"\nYou start at level {coach.level}. The Player Tracker decides when you move "
+              "up or down, from how you solve (right or wrong, hints, time), and picks clues "
+              "for you to practise.")
+    elif not state.started:
         if STREAK_TO_MOVE == 1:
-            print(f"\nYou start at level {prog.level}. Each right answer moves you up a "
+            print(f"\nYou start at level {coach.level}. Each right answer moves you up a "
                   "level; each wrong answer moves you down one.")
         else:
-            print(f"\nYou start at level {prog.level}. Get {STREAK_TO_MOVE} right in a row "
+            print(f"\nYou start at level {coach.level}. Get {STREAK_TO_MOVE} right in a row "
                   f"to level up; {STREAK_TO_MOVE} wrong in a row and you drop a level.")
     else:
-        print(f"\nWelcome back. Level {prog.level}, {state.score()}.")
-    announce_unlocks(prog.level, state.unlocked, logic)
+        print(f"\nWelcome back. Level {coach.level}, {state.score()}.")
+    announce_unlocks(coach.level, state.unlocked, logic)
     if not state.started:
         print("\n" + CONTROLS)
 
     try:
         while True:
-            level = prog.level
+            level = coach.level
             if state.pending and logic.fits(state.pending.room):
                 turn = state.pending                # the room they left, marks and hints too
                 print()
@@ -487,11 +608,11 @@ def run(state: GameState, bank, generate, slow: bool, log: GameLog, logic: Logic
                   + (", and the Solver Agent solved it independently." if checked else "."))
             turn.show()
             if bank is not None:                # build the next rooms while they solve this one
-                bank.want(prog.next_levels(both_hints=len(turn.hints) >= HINTS_PER_ROOM))
+                bank.want(coach.next_levels(both_hints=len(turn.hints) >= HINTS_PER_ROOM))
 
             def after_both_hints():             # the next room may now be at this level
                 if bank is not None:
-                    bank.want(prog.next_levels(both_hints=True))
+                    bank.want(coach.next_levels(both_hints=True))
 
             shown = time.time()
             try:
@@ -521,6 +642,10 @@ def run(state: GameState, bank, generate, slow: bool, log: GameLog, logic: Logic
             else:
                 answer = {c: ("mimic" if c in guess else "normal") for c in room["solution"]}
                 ok, message = check_answer(room, answer)
+                entry.update(answer=sorted(guess), correct=ok, skipped=False,
+                             misread_types=[] if ok else misread_types(room, answer))
+                # the Player Tracker starts planning now, while the player reads the result
+                coach.begin(entry, both_hints=len(turn.hints) >= HINTS_PER_ROOM)
                 state.played += 1
                 if ok:
                     state.correct += 1
@@ -539,16 +664,23 @@ def run(state: GameState, bank, generate, slow: bool, log: GameLog, logic: Logic
                             print("\n  Step by step:")
                         for line in solve_with_trace(room)["trace"]:
                             print("    " + line)
-                change = prog.record(ok, both_hints=len(turn.hints) >= HINTS_PER_ROOM)
-                log.write(**entry, answer=sorted(guess), correct=ok, skipped=False,
-                          level_after=prog.level)
+                change, plan = coach.finish()
+                log.write(**entry, level_after=coach.level,
+                          tracker=None if plan is None else {
+                              "source": plan.source, "move": plan.move,
+                              "focus_types": plan.focus_types,
+                              "difficulty_shift": plan.difficulty_shift,
+                              "reasons": plan.reasons})
                 if change:
-                    print(f"\n  *** {change} ***")
-                    announce_unlocks(prog.level, state.unlocked, logic)
+                    moved = plan is None or plan.move != "stay"
+                    print(f"\n  *** {change} ***" if moved else "\n  " + textwrap.fill(
+                        change, 76, subsequent_indent="  "))
+                    announce_unlocks(coach.level, state.unlocked, logic)
 
             print(f"\nScore: {state.score()}"
                   + (f"  |  streak {state.streak}" if state.streak > 1 else "")
-                  + f"  |  Level {prog.level} ({prog.progress()})")
+                  + f"  |  Level {coach.level}"
+                  + ("" if coach.on else f" ({coach.progress()})"))
 
             raw = ask("\nPlay another? [Y/n]: ").lower()
             if raw.startswith("n") or raw in ("q", "m"):
@@ -565,20 +697,26 @@ def final_summary(state: GameState):
         print(f"Final score: {state.correct}/{state.played} correct "
               f"({100 * state.correct // state.played}%)"
               + (f", best streak {state.best_streak}" if state.best_streak > 1 else "")
-              + f". Highest level reached: {state.prog.highest}.")
+              + f". Highest level reached: {state.coach.highest}.")
 
 
 def play(mode: str, level: int = 1, show_trace: bool = False, use_bank: bool = True,
          log_path: str | None = "game_log.jsonl", solver_check: bool = True):
     logic = LogicSettings.load()
-    name, generate, hint_fn = make_generator(mode, show_trace, logic, solver_check)
+    plan_ref = {"plan": None}                   # the Player Tracker's current plan
+    name, generate, hint_fn, planner = make_generator(mode, show_trace, logic, solver_check,
+                                                      plan_ref)
     slow = not name.startswith("algorithmic")
     bank = None
     if slow and use_bank and not show_trace:
         bank = RoomBank(generate, path=f"room_bank_{mode}.json", accept=logic.fits)
         bank.want([level])                  # the first room; later rooms are built ahead
     log = GameLog(log_path, name)
-    state = GameState(level)
+
+    def new_game():
+        return GameState(level, Coach(level, logic, planner, plan_ref, history=log_path))
+
+    state = new_game()
     rooms_total = 0
 
     try:
@@ -588,14 +726,14 @@ def play(mode: str, level: int = 1, show_trace: bool = False, use_bank: bool = T
                 if choice == "new" and state.started:
                     final_summary(state)
                     rooms_total += state.rooms
-                    state = GameState(level)
+                    state = new_game()
                 run(state, bank, generate, slow, log, logic, hint_fn)
             elif choice == "settings":
                 settings_menu(logic)
                 if bank is not None:
-                    bank.want([state.prog.level])   # rooms must fit the new switches
+                    bank.want([state.coach.level])  # rooms must fit the new switches
             elif choice == "rules":
-                print_rules(state.prog.highest if state.started else MAX_LEVEL, logic)
+                print_rules(state.coach.highest if state.started else MAX_LEVEL, logic)
                 ask("\nPress Enter to go back.")
             else:
                 break

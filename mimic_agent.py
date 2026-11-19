@@ -157,11 +157,27 @@ def make_brief_for(level: int, rng: random.Random, logic: LogicSettings | None =
 
 SESSION = {}
 
-def start_session(level: int, seed: int | None = None, logic=None) -> dict:
+def apply_plan(brief: dict, plan: dict | None) -> dict:
+    # The Player Tracker's plan tunes the brief: statement types the player is practising
+    # (focus_types) and a target difficulty one step easier or harder (difficulty_shift).
+    if not plan:
+        return brief
+    focus = [t for t in plan.get("focus_types") or [] if t in brief["allowed_types"]]
+    if focus:
+        brief["focus_types"] = focus
+    shift = plan.get("difficulty_shift", 0)
+    if shift:
+        lo, hi = brief["target_difficulty"]
+        lo, hi = max(1, lo + shift), min(5, hi + shift)
+        brief["target_difficulty"] = [lo, max(lo, hi)]
+    return brief
+
+def start_session(level: int, seed: int | None = None, logic=None, plan=None) -> dict:
+    # plan: the Player Tracker's plan for this player (None: the level's usual brief)
     rng = random.Random(seed)
     SESSION.clear()
-    SESSION.update(brief=make_brief_for(level, rng, logic), rng=rng, logic=logic,
-                   draft=None, draft_unique=False, final=None, checks=0)
+    SESSION.update(brief=apply_plan(make_brief_for(level, rng, logic), plan), rng=rng,
+                   logic=logic, draft=None, draft_unique=False, final=None, checks=0)
     return SESSION["brief"]
 
 
@@ -500,6 +516,10 @@ def check_room(grid_rows: int, grid_cols: int, chests: list, mimics: list,
                 report["advice"] = "Difficulty fits the brief."
             if brief_problems or design:
                 report["advice"] += " Fix the brief_problems and design_problems before submitting."
+            focus = SESSION["brief"].get("focus_types")
+            if focus and not any(st["type"] in focus for st in room["statements"]):
+                report["focus_note"] = (f"The player is practising {focus}: if you can, give at "
+                                        "least one chest a statement of that type (not required).")
             elif lo <= d <= hi:
                 report["advice"] += " Ready to submit."
             # Unique, but too few silent chests: find statements that can go.
@@ -650,6 +670,8 @@ How to work:
   picks them; don't change them), allowed statement types, silent chests, mimic-count
   setting, and the twist.
 - Decide the key deduction FIRST, then write statements that lead to the brief's mimics.
+- If the brief has focus_types, the player is practising those statement types (the
+  Player Tracker chose them): include at least one, two if they fit naturally.
   A Normal chest's statement must be TRUE; a Mimic's statement must be FALSE.
 - Use ids A, B, C... in reading order (left to right, top to bottom). Rows and cols start at 0.
 - Call check_room with the whole draft. Fix every problem it reports. If it reports a unique
@@ -772,10 +794,11 @@ def print_trace(steps):
         print(f"{labels[s['step']] + ':':<14}{detail}")
 
 
-def generate_room(agent, level=2, seed=None, show_trace=True, logic=None):
+def generate_room(agent, level=2, seed=None, show_trace=True, logic=None, plan=None):
     # Run the agent once and return (room, steps). Falls back to the algorithmic generator.
     # logic: on/off switches (LogicSettings); None means everything is on.
-    brief = start_session(level, seed, logic)
+    # plan: the Player Tracker's plan (focus_types, difficulty_shift); None for none.
+    brief = start_session(level, seed, logic, plan)
     request = "Design the next room."
     error = None
     try:
@@ -792,7 +815,9 @@ def generate_room(agent, level=2, seed=None, show_trace=True, logic=None):
     if room is None:
         source = "fallback"
         room = GeneratorAgent(seed=seed).generate(
-            profile={"level": brief["level"]}, logic=logic)
+            profile={"level": brief["level"],
+                     "focus_types": brief.get("focus_types"),
+                     "target_difficulty": brief["target_difficulty"]}, logic=logic)
         if show_trace:
             print(f"\n[The agent did not deliver a room{': ' + error if error else ''}. "
                   "Using the algorithmic generator.]")

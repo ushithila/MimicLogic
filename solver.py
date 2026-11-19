@@ -143,6 +143,8 @@ def check_answer(room: dict, answer: dict) -> tuple[bool, str]:
     """Is a player's answer right? If not, name the first rule it breaks."""
     ids, cons = _constraints(room)
     m = {c: answer.get(c) == "mimic" for c in ids}
+    # the mimic count first: "you marked 2, but this room has 1" is the clearest feedback
+    cons = sorted(cons, key=lambda con: con[2] is not None)
     for vs, check, s in cons:
         if not check({v: m[v] for v in vs}):
             if s is None:
@@ -155,6 +157,16 @@ def check_answer(room: dict, answer: dict) -> tuple[bool, str]:
     if answer != room["solution"]:
         return False, "This fits the clues, but it isn't the room's answer."
     return True, "Correct!"
+
+
+def misread_types(room: dict, answer: dict) -> list[str]:
+    """The statement types a wrong answer breaks: the statements that can't fit the
+    player's answer, so the ones they most likely misread. Used by the Player Tracker
+    to find the types a player finds hard."""
+    ids, cons = _constraints(room)
+    m = {c: answer.get(c) == "mimic" for c in ids}
+    return sorted({s["type"] for vs, check, s in cons
+                   if s is not None and not check({v: m[v] for v in vs})})
 
 
 # --------------------------------------------------------------------------

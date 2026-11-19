@@ -125,6 +125,7 @@ class OfflineStandInModel(BaseChatModel):
         s.patterns = brief.get("allowed_patterns")
         s.allow_self = brief.get("self_statements", True)
         s.directions = brief.get("direction_words", True)
+        s.focus_types = brief.get("focus_types")
         if brief.get("chest_positions"):
             s.layout = [tuple(p) for p in brief["chest_positions"].values()]
         s.minimize = False
@@ -256,3 +257,31 @@ class OfflineHintModel(BaseChatModel):
             return _call("I'll give the suggested hint.", "give_hint",
                          {"hint": json.loads(last.content)["example_hint"]})
         return _call("Hint given.")
+
+
+class OfflineTrackerModel(BaseChatModel):
+    """Scripted Player Tracker (NOT an LLM): read the summary and propose the baseline
+    plan with a message built from it."""
+
+    @property
+    def _llm_type(self) -> str:
+        return "offline-tracker"
+
+    def bind_tools(self, tools: Any, **kwargs: Any):
+        return self
+
+    def _generate(self, messages, stop=None, run_manager=None, **kwargs) -> ChatResult:
+        tools = [m for m in messages if isinstance(m, ToolMessage)]
+        if not tools:
+            return _call("I'll look at the player's progress.", "get_player_summary")
+        last = tools[-1]
+        if last.name == "get_player_summary":
+            base = json.loads(last.content)["baseline_plan"]
+            from player_tracker import Plan, PlayerTracker
+            msg = PlayerTracker.message(PlayerTracker(base["level"]), Plan(
+                base["move"], base["level"], base["focus_types"], base["difficulty_shift"]))
+            return _call("The baseline plan fits the data; I'll propose it.", "propose_plan",
+                         {"move": base["move"], "focus_types": base["focus_types"],
+                          "difficulty_shift": base["difficulty_shift"], "message": msg,
+                          "reasons": "; ".join(base["reasons"])})
+        return _call("Plan proposed.")

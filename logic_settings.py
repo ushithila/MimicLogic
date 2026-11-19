@@ -41,6 +41,8 @@ SWITCHES = [
     ("trap",         'Trap: a silent chest says "I am not a mimic."',           "Extras"),
     ("quiet",        "Quiet rooms: only two chests speak",                      "Extras"),
     ("hidden_count", "Hidden mimic count at level 5",                           "Extras"),
+    ("tracker",      "Player Tracker decides levels and practice (off: one answer moves a level)",
+                     "Game"),
 ]
 
 KEYS = [k for k, _, _ in SWITCHES]

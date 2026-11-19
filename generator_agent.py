@@ -37,6 +37,8 @@ class Settings:
     num_chests: int = 4                 # must fit in rows x cols
     allowed_types: list = field(default_factory=lambda: list(STATEMENT_TYPES))
     focus_type: str | None = None       # statement type to lean on (adaptive hook)
+    focus_types: list | None = None     # several types to lean on (from the Player Tracker)
+    target_difficulty: tuple | None = None   # (lo, hi): make a few rooms, keep the closest
     focus_weight: float = 4.0           # how strongly to prefer the focus type
     show_mimic_count: bool = True
     silent_chests: int = 0              # chests that say nothing
@@ -66,7 +68,9 @@ class GeneratorAgent:
     def decide_settings(self, profile: dict | None = None, logic=None) -> Settings:
         """
         Map a simple player profile to settings.
-        profile = {"level": 1-5, "weak_type": "if_then" | None}
+        profile = {"level": 1-5, "weak_type": "if_then" | None,
+                   "focus_types": [...], "target_difficulty": (lo, hi)}
+        (focus_types and target_difficulty come from the Player Tracker's plan)
         logic: a LogicSettings (on/off switches); None means everything is on.
         """
         profile = profile or {}
@@ -86,6 +90,11 @@ class GeneratorAgent:
         settings = Settings(rows=rows, cols=cols, num_chests=n, allowed_types=types,
                             focus_type=weak, show_mimic_count=show, silent_chests=silent,
                             quiet_chance=quiet, trap_chance=trap, minimize=level >= 3)
+        focus = [t for t in profile.get("focus_types") or [] if t in types]
+        if focus:
+            settings.focus_types = focus
+        if profile.get("target_difficulty"):
+            settings.target_difficulty = tuple(profile["target_difficulty"])
         if logic is not None:                   # apply the on/off switches
             settings.allowed_types = logic.types_for_level(types)
             settings.patterns = logic.patterns()
@@ -98,6 +107,9 @@ class GeneratorAgent:
                 settings.show_mimic_count = True
             if settings.focus_type not in settings.allowed_types:
                 settings.focus_type = None
+            if settings.focus_types:
+                settings.focus_types = [t for t in settings.focus_types
+                                        if t in settings.allowed_types] or None
         return settings
 
     # ---------------------------------------------------------------- BUILD
@@ -163,7 +175,8 @@ class GeneratorAgent:
         return out
 
     def _choose(self, cands, s: Settings):
-        weights = [(s.focus_weight if c["type"] == s.focus_type else 1.0)
+        focus = set(s.focus_types or []) | ({s.focus_type} if s.focus_type else set())
+        weights = [(s.focus_weight if c["type"] in focus else 1.0)
                    * (s.self_weight if c["speaker"] in c["targets"] else 1.0) for c in cands]
         # prefer each type equally, not each target combination
         per_type = {}
@@ -189,8 +202,26 @@ class GeneratorAgent:
                     room["meta"]["attempts"] = attempt
                     if note:
                         room["meta"]["adjusted"] = note
-                    return room
+                    return self._aim(room, s) if s.target_difficulty else room
         raise RuntimeError("No uniquely solvable room found; loosen the settings.")
+
+    def _aim(self, room: dict, s: Settings, tries: int = 8) -> dict:
+        """Make a few more rooms with the same settings and keep the one closest to the
+        target difficulty (rooms take milliseconds, so this is cheap)."""
+        lo, hi = s.target_difficulty
+        miss = lambda r: max(lo - r["meta"]["difficulty"], r["meta"]["difficulty"] - hi, 0)
+        best = room
+        for _ in range(tries):
+            if miss(best) == 0:
+                break
+            other = self._attempt(s)
+            if other and miss(other) < miss(best):
+                other["meta"]["attempts"] = best["meta"]["attempts"]
+                if best["meta"].get("adjusted"):
+                    other["meta"]["adjusted"] = best["meta"]["adjusted"]
+                best = other
+        best["meta"]["target_difficulty"] = [lo, hi]
+        return best
 
     def _fallbacks(self, profile, logic, s: Settings):
         """When the logic switches rule out a room at this level (e.g. level 1 with
@@ -302,6 +333,7 @@ class GeneratorAgent:
             "quiet_room": quiet,
             "trap": trap is not None,
             "focus_type": s.focus_type,
+            "focus_types": s.focus_types,
             "repairs": repairs,
             "assumption_depth": result["max_depth"],
             "case_splits": result["case_splits"],
