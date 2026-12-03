@@ -45,9 +45,10 @@ from solver import check_answer, misread_types, solve_all, solve_with_trace, sym
 from room_bank import RoomBank
 
 MAX_GENERATION_TRIES = 3
-MIN_LEVEL, MAX_LEVEL = 1, 5
+MIN_LEVEL, MAX_LEVEL = 1, 10 ** 6  # no ceiling
 STREAK_TO_MOVE = 1          # right (or wrong) answers in a row needed to change level
                             # (1 for testing and demos; 2 or 3 makes levels steadier)
+
 
 
 # --------------------------------------------------------------------------
@@ -59,16 +60,15 @@ def symbolic_hints(room, marks, number, previous=None):
 
 
 def plan_for(plan_ref: dict, level: int) -> dict:
-    """The Player Tracker's current plan, as generator settings for a room at `level`:
-    the focus types always, the difficulty shift only for the plan's own level (rooms
-    built ahead for other levels start at their usual difficulty)."""
+    """Generator settings from the Player Tracker's plan. `level` is int(rating); a room
+    built ahead for another level uses the middle of that level."""
     plan = plan_ref.get("plan")
-    if plan is None:
-        return {}
-    out = {"focus_types": plan.focus_types}
-    if level == plan.level and plan.difficulty_shift:
-        out["difficulty_shift"] = plan.difficulty_shift
-        out["target_difficulty"] = list(plan.target_difficulty())
+    out = {"rating": level + 0.5}
+    if plan is not None:
+        out["focus_types"] = plan.focus_types
+        if plan.level == level:
+            out["rating"] = plan.rating
+            out["difficulty_shift"] = plan.difficulty_shift
     return out
 
 
@@ -81,14 +81,13 @@ def make_generator(mode: str, show_trace: bool, logic: LogicSettings, solver_che
     hint agent and plans from the Tracker Agent; with --fast, all three are symbolic."""
     plan_ref = plan_ref if plan_ref is not None else {}
     if mode == "fast":
-        from generator_agent import GeneratorAgent
-        gen = GeneratorAgent()
+        import endless_generator
 
         def fast(level):
             p = plan_for(plan_ref, level)
-            return gen.generate(profile={"level": level, "focus_types": p.get("focus_types"),
-                                         "target_difficulty": p.get("target_difficulty")},
-                                logic=logic)
+            return endless_generator.generate_for_rating(
+                p["rating"], logic=logic, focus_types=p.get("focus_types"),
+                shift=p.get("difficulty_shift", 0))
         return "algorithmic generator", fast, symbolic_hints, None
 
     if mode == "offline":
@@ -109,10 +108,11 @@ def make_generator(mode: str, show_trace: bool, logic: LogicSettings, solver_che
 
     def generate(level):
         p = plan_for(plan_ref, level)
-        room, _ = mimic_agent.generate_room(mimic_agent.agent, level=level,
-                                            show_trace=show_trace, logic=logic,
-                                            plan={k: p[k] for k in ("focus_types", "difficulty_shift")
-                                                  if k in p} or None)
+        room, _ = mimic_agent.generate_room(
+            mimic_agent.agent, level=level, show_trace=show_trace, logic=logic,
+            plan={k: p[k] for k in ("focus_types", "difficulty_shift") if k in p} or None,
+            rating=p["rating"])
+        
         if solver_check:
             if show_trace:
                 print("\n--- The Solver Agent checks the room ---")
@@ -668,6 +668,7 @@ def run(state: GameState, bank, generate, slow: bool, log: GameLog, logic: Logic
                 log.write(**entry, level_after=coach.level,
                           tracker=None if plan is None else {
                               "source": plan.source, "move": plan.move,
+                              "rating": round(plan.rating, 2),
                               "focus_types": plan.focus_types,
                               "difficulty_shift": plan.difficulty_shift,
                               "reasons": plan.reasons})
@@ -754,8 +755,8 @@ def main():
                        help="use the algorithmic generator (instant, no API key)")
     group.add_argument("--offline", action="store_true",
                        help="use the agent harness with the scripted stand-in (no API key)")
-    p.add_argument("--level", type=int, default=1, choices=range(MIN_LEVEL, MAX_LEVEL + 1),
-                   help="starting level (default 1; for testing and demos)")
+    p.add_argument("--level", type=int, default=1, 
+               help="starting level (for testing)")
     p.add_argument("--trace", action="store_true",
                    help="show the agent's ReAct trace (turns off the room bank)")
     p.add_argument("--no-bank", action="store_true",

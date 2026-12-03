@@ -45,11 +45,10 @@ def rooms_from_sample(per_level: int, agent: bool) -> list[dict]:
         make = lambda lvl: mimic_agent.generate_room(mimic_agent.agent, level=lvl,
                                                      show_trace=False)[0]
     else:
-        from generator_agent import GeneratorAgent
-        gen = GeneratorAgent()
-        make = lambda lvl: gen.generate(profile={"level": lvl})
+        from endless_generator import generate_for_rating
+        make = lambda lvl: generate_for_rating(lvl + 0.5)
     out = []
-    for lvl in range(1, 6):
+    for lvl in range(1, 13):
         for _ in range(per_level):
             room = make(lvl)
             out.append({"level": lvl, "chests": len(room["chests"]),

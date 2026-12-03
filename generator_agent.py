@@ -45,6 +45,7 @@ class Settings:
     min_mimics: int = 1
     max_mimics: int | None = None       # default: about half the chests
     minimize: bool = False              # drop statements that aren't needed
+    min_statements: int | None = None   # lowest clue count minimize may reach
     mimics: list | None = None          # force these chest ids to be the mimics
     quiet_chance: float = 0.0           # chance of a 'quiet room' (only 2 chests speak)
     trap_chance: float = 0.0            # chance a silent chest says 'I am not a mimic'
@@ -309,7 +310,7 @@ class GeneratorAgent:
 
         if s.minimize and not quiet:
             # never strip a room below "one more silent chest than asked for"
-            floor = max(2, s.num_chests - n_silent - 1)
+            floor = (s.min_statements if s.min_statements is not None else max(2, s.num_chests - n_silent - 1))
             self._minimize(room, floor)
         if len(chests) >= 4 and len(room["statements"]) <= 2 < len(chests) - n_silent:
             return None                 # an accidental quiet room: try again

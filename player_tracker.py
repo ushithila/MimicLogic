@@ -1,24 +1,25 @@
 """
-Mimic Logic - the Player Tracker (symbolic core).
+Mimic Logic - the Player Tracker (symbolic core), endless-rating version.
 
-Reads what the player has done (the same entries play.py writes to game_log.jsonl)
-and decides two things after each room:
+Reads what the player has done (the entries play.py writes to game_log.jsonl) and decides,
+after each room:
 
-1. The level move: up, stay or down. Instead of "one answer moves a level", it looks
-   at the last few rooms at this level, how many hints they needed and how long they
-   took. A clean solve moves you up; a lucky one after two misses may not.
-2. How to tune the next rooms inside the level: which statement types to practise
-   (the ones you get wrong most) and whether to aim a little easier or harder.
+1. The player's RATING (a float with no ceiling; see difficulty.py). The "level" shown to
+   the player is int(rating). Each room moves the rating by how much better or worse the
+   player did than expected for that room's measured difficulty (an Elo-style update that
+   uses room_score as the outcome, so hints and speed count).
+2. How to tune the next rooms: which statement types to practise (the ones wrong answers
+   keep breaking) and whether to aim a little easier or harder (difficulty_shift).
 
-This file is plain Python, no language model, so it is fast and always available. The
-Tracker Agent (tracker_agent.py) reads the same numbers through its tools, and its
-plans are checked against the same rules; if it fails, this plan is used.
+Plain Python, no language model. The Tracker Agent (tracker_agent.py) reads the same
+numbers through its tools; the level move and rating always come from here, and the agent
+only chooses focus types, the shift and the message.
 
 Usage:
     tracker = PlayerTracker(level=1)
     tracker.load_history("game_log.jsonl")       # long-term skills from earlier games
     plan = tracker.record(entry)                 # after each room -> Plan
-    plan.move, plan.level, plan.focus_types, plan.difficulty_shift, plan.message
+    plan.rating, plan.level, plan.move, plan.focus_types, plan.difficulty_shift, plan.message
 """
 
 from __future__ import annotations
@@ -26,20 +27,14 @@ from __future__ import annotations
 import json
 import os
 import random
+import re
 from dataclasses import asdict, dataclass, field
 
-MIN_LEVEL, MAX_LEVEL = 1, 5
+from difficulty import (MIN_RATING, SHIFT_STEP, STRETCH, k_factor, next_rating, expected,
+                        types_at)
 
-# Statement types each level can use (the same as the generators' level tables).
-LEVEL_TYPES = {
-    1: ["is_mimic", "not_mimic"],
-    2: ["is_mimic", "not_mimic", "either_one", "same_kind"],
-    3: ["is_mimic", "not_mimic", "either_one", "same_kind", "if_then", "next_to"],
-    4: ["is_mimic", "not_mimic", "either_one", "same_kind", "if_then", "next_to", "pattern"],
-    5: ["is_mimic", "not_mimic", "either_one", "same_kind", "if_then", "next_to", "pattern"],
-}
-# Each level's usual target difficulty; the tracker can shift it by one step.
-LEVEL_TARGET = {1: (1, 2), 2: (2, 3), 3: (2, 4), 4: (3, 5), 5: (4, 5)}
+MIN_LEVEL = 1
+MAX_LEVEL = 10 ** 6          # no ceiling; kept so older imports keep working
 
 TYPE_NAMES = {
     "is_mimic": '"Chest X is a mimic"', "not_mimic": '"Chest X is not a mimic"',
@@ -48,10 +43,7 @@ TYPE_NAMES = {
     "pattern": "pattern statements",
 }
 
-WINDOW = 3                 # rooms at the current level considered for a move
-UP_SCORE = 0.75            # average room score needed to move up
-FAST_UP_SCORE = 0.95       # one room this good moves you up straight away
-DOWN_MISSES = 2            # wrong answers among the last WINDOW rooms to move down
+WINDOW = 3                 # recent rooms looked at for the difficulty shift
 
 
 def room_score(entry: dict) -> float | None:
@@ -63,12 +55,12 @@ def room_score(entry: dict) -> float | None:
     if not entry["correct"]:
         return 0.0
     score = {0: 1.0, 1: 0.75}.get(entry.get("hints_used", 0), 0.5)
-    expected = expected_seconds(entry)
+    expected_secs = expected_seconds(entry)
     secs = entry.get("seconds")
-    if secs is not None and expected:
-        if secs < 0.5 * expected:
+    if secs is not None and expected_secs:
+        if secs < 0.5 * expected_secs:
             score += 0.05
-        elif secs > 2.5 * expected:
+        elif secs > 2.5 * expected_secs:
             score -= 0.15
     return max(0.0, min(1.0, score))
 
@@ -79,20 +71,28 @@ def expected_seconds(entry: dict) -> float:
     return 20 + 20 * d + 5 * (entry.get("num_chests") or 4)
 
 
+def _dkey(entry: dict) -> int:
+    return round(entry.get("difficulty") or 0)
+
+
 @dataclass
 class Plan:
-    move: str                          # "up" | "stay" | "down"
-    level: int                         # the level for the next room
+    move: str                          # "up" | "stay" | "down": does the level number change
+    level: int                         # int(rating) for the next room
     focus_types: list = field(default_factory=list)   # statement types to practise
-    difficulty_shift: int = 0          # -1 easier, 0, +1 harder (inside the level)
+    difficulty_shift: int = 0          # -1 easier, 0, +1 harder (SHIFT_STEP rating each)
     message: str = ""                  # one or two sentences for the player
     reasons: list = field(default_factory=list)       # why, for the trace and the log
     source: str = "symbolic"           # "symbolic" or "agent"
+    rating: float | None = None        # the rating for the next room
 
-    def target_difficulty(self) -> tuple[int, int]:
-        lo, hi = LEVEL_TARGET[self.level]
-        lo, hi = lo + self.difficulty_shift, hi + self.difficulty_shift
-        return max(1, lo), min(5, max(hi, max(1, lo)))
+    def __post_init__(self):
+        if self.rating is None:
+            self.rating = float(self.level)
+
+    def target_difficulty(self) -> float:
+        """How hard the next room should measure."""
+        return max(1.0, self.rating + STRETCH + SHIFT_STEP * self.difficulty_shift)
 
     def to_dict(self) -> dict:
         return asdict(self)
@@ -101,16 +101,26 @@ class Plan:
 class PlayerTracker:
     def __init__(self, level: int = 1, allowed_types=None):
         self.last = None
-        self.level = level
-        self.highest = level
+        start = float(level) + (0.5 if level > 1 else 0.0)   # mid-level, so one miss can't
+        self.rating = start                                    # change the level straight away
+        self.highest = int(level)
         self.history: list[dict] = []          # every answered room, all games
         self.run: list[dict] = []              # this game only
         self.allowed_types = allowed_types     # callable: types switched on, or None
-        self.plan = Plan("stay", level)
+        self.plan = Plan("stay", int(level), rating=start)
+        self._rated = None                     # the entry the rating already includes
+
+    @property
+    def level(self) -> int:
+        return int(self.rating)
+
+    @level.setter
+    def level(self, value):                    # play.py's simple mode sets the level directly
+        self.rating = float(value)
 
     # ------------------------------------------------------------- history
     def load_history(self, path: str = "game_log.jsonl", limit: int = 200):
-        """Long-term skills come from earlier games too (levels don't)."""
+        """Long-term skills come from earlier games too (the rating doesn't)."""
         if not path or not os.path.exists(path):
             return
         with open(path) as f:
@@ -126,20 +136,19 @@ class PlayerTracker:
     # ------------------------------------------------------------- stats
     def type_skill(self, entries=None) -> dict:
         """Per statement type: rooms seen, average score, and 'vs_level': how much better
-        or worse the player does in rooms with this type than in other rooms at the same
-        level (so a type that only appears at harder levels isn't blamed for the level).
-        vs_level is pulled towards 0 when there is little data."""
+        or worse the player does in rooms with this type than in other rooms of the same
+        level and difficulty (so a type that only appears in harder rooms isn't blamed for
+        the difficulty). vs_level is pulled towards 0 when there is little data."""
         entries = [e for e in (self.history if entries is None else entries)
                    if room_score(e) is not None]
         by_level, by_diff = {}, {}
         for e in entries:
             by_level.setdefault(e.get("level"), []).append(room_score(e))
-            by_diff.setdefault((e.get("level"), e.get("difficulty")), []).append(room_score(e))
+            by_diff.setdefault((e.get("level"), _dkey(e)), []).append(room_score(e))
         out = {}
         for e in entries:
             sc = room_score(e)
-            # compare with rooms of the same level and difficulty when there are enough
-            peers = by_diff[(e.get("level"), e.get("difficulty"))]
+            peers = by_diff[(e.get("level"), _dkey(e))]
             if len(peers) < 3:
                 peers = by_level[e.get("level")]
             others = (sum(peers) - sc) / (len(peers) - 1) if len(peers) > 1 else sc
@@ -163,9 +172,9 @@ class PlayerTracker:
         """Everything the Tracker Agent's get_player_summary tool shows."""
         answered = [e for e in self.history if room_score(e) is not None]
         recent = answered[-10:]
-        here = self._at_level()
         return {
             "current_level": self.level,
+            "current_rating": round(self.rating, 2),
             "highest_level": self.highest,
             "rooms_answered": len(answered),
             "rooms_this_game": len(self.run),
@@ -176,9 +185,9 @@ class PlayerTracker:
             "hints_per_room_recent": (round(sum(e.get("hints_used", 0) for e in recent)
                                             / len(recent), 2) if recent else None),
             "speed_recent": self._speed(recent),
-            "at_this_level": [self._brief_entry(e) for e in here],
+            "recent_rooms_this_game": [self._brief_entry(e) for e in self.run[-WINDOW:]],
             "skill_by_statement_type": self.type_skill(),
-            "unlocked_types": self._unlocked(self.level),
+            "unlocked_types": self._unlocked(self.rating),
         }
 
     # ------------------------------------------------------------- decisions
@@ -198,118 +207,85 @@ class PlayerTracker:
     def apply(self, plan: Plan):
         """Adopt a plan (from decide(), or from the Tracker Agent after check_plan())."""
         self.plan = plan
-        self.level = plan.level
+        self.rating = plan.rating
         self.highest = max(self.highest, self.level)
-
-    def check_plan(self, move: str, focus_types, difficulty_shift: int,
-                   message: str) -> list[str]:
-        """Problems with a proposed plan (empty if it's allowed). The game's rules:
-        moves are one level; up only after a right answer without both hints; down only
-        after a wrong answer; focus only on types unlocked (and switched on) at the next
-        level; difficulty shifts of one step, and only when staying."""
-        last = getattr(self, "last", None)
-        problems = []
-        if move not in ("up", "stay", "down"):
-            return [f"move must be 'up', 'stay' or 'down', not {move!r}."]
-        answered = last is not None and room_score(last) is not None
-        if move == "up":
-            if not answered or not last["correct"]:
-                problems.append("Can't move up: the last room wasn't answered correctly.")
-            elif last.get("hints_used", 0) >= 2:
-                problems.append("Can't move up: the last room used both hints (game rule).")
-            elif self.level >= MAX_LEVEL:
-                problems.append("Already at the top level.")
-        if move == "down":
-            if not answered or last["correct"]:
-                problems.append("Can't move down: the last room wasn't answered wrongly.")
-            elif self.level <= MIN_LEVEL:
-                problems.append("Already at level 1.")
-        level = max(MIN_LEVEL, min(MAX_LEVEL, self.level + {"up": 1, "down": -1}.get(move, 0)))
-        bad = [t for t in focus_types or [] if t not in self._unlocked(level)]
-        if bad:
-            problems.append(f"focus_types {bad} aren't available at level {level}; choose from "
-                            f"{self._unlocked(level)}.")
-        if len(focus_types or []) > 2:
-            problems.append("At most two focus_types.")
-        if difficulty_shift not in (-1, 0, 1):
-            problems.append("difficulty_shift must be -1, 0 or 1.")
-        elif difficulty_shift and move != "stay":
-            problems.append("Only shift difficulty when staying: a new level starts at its "
-                            "usual difficulty.")
-        import re
-        sentences = len(re.findall(r"[.!?](?=\s|$)", re.sub(r"\.\.\.", "", message or "")))
-        if not message or len(message) > 300 or sentences > 3:
-            problems.append("The message must be one or two short sentences (under 300 characters).")
-        return problems
+        self._rated = self.last
 
     def decide(self, last: dict | None = None) -> Plan:
-        """The symbolic plan: level move, focus types and difficulty shift."""
-        move, reasons = self._move(last)
-        level = self.level + {"up": 1, "down": -1}.get(move, 0)
-        level = max(MIN_LEVEL, min(MAX_LEVEL, level))
-        if level == self.level:
-            move = "stay" if move != "stay" else move
-        focus, why = self._focus(level)
-        shift, why_shift = self._shift(move)
-        plan = Plan(move, level, focus, shift, reasons=reasons + why + why_shift)
+        """The symbolic plan. Pure: it doesn't change the tracker until apply()."""
+        old = self.rating
+        new, reasons = self._rate(last)
+        move = "up" if int(new) > int(old) else "down" if int(new) < int(old) else "stay"
+        focus, why = self._focus(new)
+        shift, why_shift = self._shift()
+        plan = Plan(move, int(new), focus, shift, reasons=reasons + why + why_shift,
+                    rating=new)
         plan.message = self.message(plan)
         return plan
 
     def possible_levels(self) -> list[int]:
         """Levels the next room could be at (the room bank builds these ahead): this
         level first, since staying can follow any answer, then up, then down."""
-        return list(dict.fromkeys(max(MIN_LEVEL, min(MAX_LEVEL, self.level + d))
-                                  for d in (0, 1, -1)))
+        n, d = len(self.run), self.rating + STRETCH
+        up = next_rating(self.rating, 1.0, d, n)
+        down = next_rating(self.rating, 0.0, d, n, correct=False)
+        return list(dict.fromkeys(max(MIN_LEVEL, int(r)) for r in (self.rating, up, down)))
+
+    def check_plan(self, move: str, focus_types, difficulty_shift: int,
+                   message: str) -> list[str]:
+        """Problems with a proposed plan (empty if it's allowed). The level move comes from
+        the rating; the agent chooses at most two focus types unlocked (and switched on) at
+        the next rating, a shift of -1, 0 or +1, and a short message."""
+        if move not in ("up", "stay", "down"):
+            return [f"move must be 'up', 'stay' or 'down', not {move!r}."]
+        base = self.decide(self.last)
+        problems = []
+        if move != base.move:
+            problems.append(f"The level move follows from the rating system, which says "
+                            f"'{base.move}'. Use that.")
+        unlocked = self._unlocked(base.rating)
+        bad = [t for t in focus_types or [] if t not in unlocked]
+        if bad:
+            problems.append(f"focus_types {bad} aren't available yet; choose from {unlocked}.")
+        if len(focus_types or []) > 2:
+            problems.append("At most two focus_types.")
+        if difficulty_shift not in (-1, 0, 1):
+            problems.append("difficulty_shift must be -1, 0 or 1.")
+        sentences = len(re.findall(r"[.!?](?=\s|$)", re.sub(r"\.\.\.", "", message or "")))
+        if not message or len(message) > 300 or sentences > 3:
+            problems.append("The message must be one or two short sentences (under 300 characters).")
+        return problems
 
     # ------------------------------------------------------------- rules
-    def _at_level(self) -> list[dict]:
-        """This game's rooms since arriving at the current level."""
-        out = []
-        for e in reversed(self.run):
-            if e.get("level") != self.level:
-                break
-            out.append(e)
-        return list(reversed(out))[-WINDOW:]
+    def _rate(self, last):
+        """The rating after `last`, and the reasons."""
+        if last is None or room_score(last) is None or last is self._rated:
+            return self.rating, ["No new answered room to rate."]
+        s = room_score(last)
+        d = last.get("difficulty") or self.rating
+        new = next_rating(self.rating, s, d, max(0, len(self.run) - 1),
+                          correct=bool(last.get("correct")), hints=last.get("hints_used", 0))
+        why = (f"Rating {self.rating:.2f} -> {new:.2f}: the room scored {s:.2f} where "
+               f"{expected(self.rating, d):.2f} was expected at difficulty {d:.1f}.")
+        if last.get("correct") and last.get("hints_used", 0) >= 2:
+            why += " Both hints were used, so the rating can't rise (game rule)."
+        return new, [why]
 
-    def _move(self, last):
-        here = self._at_level()
-        if last is None or room_score(last) is None or not here:
-            return "stay", ["No answered room yet at this level."]
-        scores = [room_score(e) for e in here]
-        s = scores[-1]
-        avg = sum(scores) / len(scores)
-        misses = sum(1 for e in here if not e["correct"])
-        if last["correct"]:
-            if last.get("hints_used", 0) >= 2:
-                return "stay", ["Right, but with both hints: no level up (game rule)."]
-            if s >= FAST_UP_SCORE:
-                return "up", [f"A clean solve (score {s:.2f}) moves you up straight away."]
-            if len(here) >= 2 and avg >= UP_SCORE:
-                return "up", [f"Average score {avg:.2f} over the last {len(here)} rooms here."]
-            return "stay", [f"Right (score {s:.2f}), but not yet solid at this level "
-                            f"(average {avg:.2f} over {len(here)} room(s); "
-                            f"{UP_SCORE} needed over 2+ rooms)."]
-        if misses >= DOWN_MISSES:
-            return "down", [f"{misses} misses in the last {len(here)} rooms at this level."]
-        return "stay", ["One miss: staying to try another room at this level."]
-
-    def _unlocked(self, level: int) -> list[str]:
-        types = LEVEL_TYPES[level]
+    def _unlocked(self, rating: float) -> list[str]:
+        types = types_at(rating)
         if self.allowed_types is not None:
             on = set(self.allowed_types())
             types = [t for t in types if t in on]
         return types
 
-    def _focus(self, level: int):
+    def _focus(self, rating: float):
         """Up to two unlocked statement types the player does clearly worse on than
         usual: wrong answers often break their statements (2+ times in 4+ rooms), so
         the next rooms practise them."""
         skills = self.type_skill()
-        unlocked = self._unlocked(level)
+        unlocked = self._unlocked(rating)
         if not skills:
             return [], []
-        # main signal: how often wrong answers broke statements of this type; backed up
-        # by doing worse than usual in rooms with this type
         mean_rate = sum(d["misread_rate"] for d in skills.values()) / len(skills)
         weak = sorted((-(d["misread_rate"] - mean_rate) + d["vs_level"], t)
                       for t, d in skills.items()
@@ -323,39 +299,35 @@ class PlayerTracker:
             f"{skills[t]['rooms']} rooms; {skills[t]['vs_level']:+.2f} vs. usual)"
             for t in focus) + "."]
 
-    def _shift(self, move: str):
-        """Aim a step easier after a rough patch, a step harder after a strong one
-        (only when staying at the level: a new level starts at its usual target)."""
-        if move != "stay":
-            return 0, []
-        recent = [room_score(e) for e in self._at_level()]
+    def _shift(self):
+        """A short-term nudge on top of the rating: a step easier after a rough patch,
+        a step harder after a strong one."""
+        recent = [room_score(e) for e in self.run[-WINDOW:]]
         if not recent:
+            return 0, []
+        if len(recent) < 2:
             return 0, []
         avg = sum(recent) / len(recent)
         if avg < 0.4:
-            return -1, [f"Average {avg:.2f} here: aiming a step easier inside the level."]
-        if avg >= 0.85 and len(recent) >= 2:
-            return 1, [f"Average {avg:.2f} here: aiming a step harder inside the level."]
+            return -1, [f"Average {avg:.2f} lately: aiming a step easier."]
+        if avg >= 0.85:
+            return 1, [f"Average {avg:.2f} lately: aiming a step harder."]
         return 0, []
 
     # ------------------------------------------------------------- words
     def message(self, plan: Plan) -> str:
         """One or two sentences for the player."""
+        change = plan.rating + SHIFT_STEP * plan.difficulty_shift - self.rating
         if plan.move == "up":
             text = f"Level up! On to level {plan.level}."
         elif plan.move == "down":
             text = f"Back to level {plan.level} to sharpen up."
-        elif plan.level == MAX_LEVEL and self.run and self.run[-1].get("correct"):
-            text = "You're at the top level."
+        elif change > 0.05:
+            text = f"Staying at level {plan.level}, but the rooms are getting trickier."
+        elif change < -0.05:
+            text = f"Staying at level {plan.level}: the next room eases off a little."
         else:
             text = f"Staying at level {plan.level}."
-            if self.run and not self.run[-1].get("correct"):
-                text = f"Staying at level {plan.level} for another try."
-            elif self.run and self.run[-1].get("correct"):
-                if self.run[-1].get("hints_used", 0) >= 2:
-                    text += " A solve without both hints will move you up."
-                else:
-                    text += " One more clean solve should move you up."
         if plan.focus_types:
             names = " and ".join(TYPE_NAMES.get(t, t) for t in plan.focus_types)
             text += f" The next rooms include more {names} clues, to practise them."
@@ -383,7 +355,7 @@ class PlayerTracker:
 
 @dataclass
 class SimPlayer:
-    """A made-up player. `level_skill` is the level they can handle; `weak` lists
+    """A made-up player. `level_skill` is the rating they can handle; `weak` lists
     statement types they get wrong more often; `hint_happy` makes them ask for hints."""
     name: str
     level_skill: float
@@ -400,8 +372,7 @@ class SimPlayer:
         import math
         types = sorted({s["type"] for s in room["statements"]})
         d = room.get("meta", {}).get("difficulty") or 2
-        gap = self.level_skill - (level + 0.3 * (d - 2)) - sum(
-            self.weak.get(t, 0) for t in types)
+        gap = self.level_skill - d - sum(self.weak.get(t, 0) for t in types)
         p = 1 / (1 + math.exp(-1.5 * gap))
         hints = 0
         if p < 0.75 and self.rng.random() < self.hint_happy + (0.75 - p):

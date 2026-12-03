@@ -210,8 +210,8 @@ def give_hint(hint):
                         "and the player's own marks instead; suppositions ('Suppose C is "
                         "Normal...') are fine.")
     import re
-    if re.search(r"\b(wrong|incorrect|mistake|mistaken)\b[^.]*\bmark(ed)? (on )?[A-G]\b|"
-                 r"\bmark(ed)? (on )?[A-G]\b[^.]*\b(wrong|incorrect|mistake)", hint, re.I):
+    if re.search(r"\b(wrong|incorrect|mistake|mistaken)\b[^.]*\bmark(ed)? (on )?[A-I]\b|"
+                 r"\bmark(ed)? (on )?[A-I]\b[^.]*\b(wrong|incorrect|mistake)", hint, re.I):
         problems.append("The hint says which mark is wrong. Say that one of the marks involved "
                         "needs another look instead.")
     if len(hint) > 320:
@@ -392,7 +392,7 @@ def keep_hinting(state, runtime):
 solver_agent = create_agent(
     model=solve_model, tools=SOLVER_TOOLS, system_prompt=SOLVER_PROMPT,
     middleware=[one_tool_call_at_a_time, keep_solving,
-                ModelCallLimitMiddleware(run_limit=32), ToolCallLimitMiddleware(run_limit=28),
+                ModelCallLimitMiddleware(run_limit=52), ToolCallLimitMiddleware(run_limit=48),
                 ToolRetryMiddleware(max_retries=2, initial_delay=0.5)])
 
 hint_agent = create_agent(

@@ -16,6 +16,8 @@ Set MIMIC_OFFLINE=1 to use the scripted stand-in instead of the model (no API ke
 
 import os
 from dotenv import load_dotenv
+from difficulty import UNLOCK_AT
+from player_tracker import Plan, PlayerTracker, SimPlayer, expected_seconds, room_score
 
 load_dotenv()
 USE_OFFLINE_MODEL = os.getenv("MIMIC_OFFLINE") == "1"
@@ -30,7 +32,7 @@ import random
 from typing import Literal
 
 # Shared Mimic Logic code (must be next to this notebook)
-from player_tracker import (LEVEL_TARGET, LEVEL_TYPES, Plan, PlayerTracker, SimPlayer,
+from player_tracker import (Plan, PlayerTracker, SimPlayer,
                             expected_seconds, room_score)
 from generator_agent import GeneratorAgent
 
@@ -58,11 +60,17 @@ def get_player_summary():
         summary["last_room"]["expected_seconds"] = round(expected_seconds(last))
     base = tracker.decide(last)
     summary["baseline_plan"] = {"move": base.move, "level": base.level,
-                                "focus_types": base.focus_types,
+                                "rating": round(base.rating, 2), "focus_types": base.focus_types,
                                 "difficulty_shift": base.difficulty_shift,
                                 "reasons": base.reasons}
     return summary
 
+RULES_FOR_PLANS = [
+    "The level move comes from the rating system: copy baseline_plan's move. There is no top level.",
+    "focus_types (at most 2) must be unlocked at the next rating.",
+    "difficulty_shift is -1, 0 or +1 (half a rating point each) and may be used with any move.",
+    "The message is one or two short sentences to the player, about their progress.",
+]
 
 def get_recent_rooms(n=6):
     tracker = TRACKER_SESSION["tracker"]
@@ -77,21 +85,11 @@ def get_recent_rooms(n=6):
                     "score": room_score(e)})
     return out
 
-
-RULES_FOR_PLANS = [
-    "Moves are one level at a time: up, stay or down.",
-    "Move up only after a right answer, and never after a room that used both hints.",
-    "Move down only after a wrong answer.",
-    "focus_types (at most 2) must be unlocked at the level of the next room.",
-    "difficulty_shift is -1, 0 or +1, and only when staying: a new level starts at its usual difficulty.",
-    "The message is one or two short sentences to the player, about their progress.",
-]
-
 def get_level_guide():
     tracker = TRACKER_SESSION["tracker"]
-    return {"levels": {lvl: {"statement_types": tracker._unlocked(lvl),
-                             "usual_target_difficulty": list(LEVEL_TARGET[lvl])}
-                       for lvl in LEVEL_TYPES},
+    return {"rating": round(tracker.rating, 2),
+            "unlocks_at_level": dict(UNLOCK_AT),
+            "unlocked_now": tracker._unlocked(tracker.rating),
             "rules": RULES_FOR_PLANS}
 
 
@@ -101,10 +99,11 @@ def propose_plan(move, focus_types, difficulty_shift, message, reasons):
     if problems:
         TRACKER_SESSION["rejected"] += 1
         return {"accepted": False, "problems": problems}
-    level = max(1, min(5, tracker.level + {"up": 1, "down": -1}.get(move, 0)))
-    TRACKER_SESSION["plan"] = Plan(move, level, list(focus_types or []), difficulty_shift,
-                                   message.strip(), reasons=[reasons], source="agent")
-    return {"accepted": True, "next_level": level}
+    base = tracker.decide(tracker.last)
+    TRACKER_SESSION["plan"] = Plan(base.move, base.level, list(focus_types or []),
+                                   difficulty_shift, message.strip(), reasons=[reasons],
+                                   source="agent", rating=base.rating)
+    return {"accepted": True, "next_level": base.level}
 
 
 from langchain.tools import tool
@@ -135,7 +134,7 @@ def get_level_guide_tool() -> dict:
 def propose_plan_tool(move: Literal["up", "stay", "down"], focus_types: list[StatementType],
                       difficulty_shift: Literal[-1, 0, 1], message: str, reasons: str) -> dict:
     '''Propose the plan for the next room: the level move, up to two statement types to
-    practise (or []), a difficulty shift inside the level (-1, 0, +1; only when staying),
+    practise (or []), a difficulty shift (-1, 0, +1).),
     a one- or two-sentence message to the player, and your reasons (for the log). Rejected
     plans come back with problems: fix them and propose again.'''
     return propose_plan(move, focus_types, difficulty_shift, message, reasons)
@@ -168,8 +167,9 @@ How to work:
   expected = still working it out), and patterns over several rooms, not just the last one.
 - focus_types: statement types the player keeps misreading (misread counts and a negative
   vs_level), at most two, and only ones unlocked at the next level. [] if nothing stands out.
-- difficulty_shift: -1 after a rough patch at this level, +1 when they're cruising, else 0;
-  only when staying.
+- difficulty_shift: -1 after a rough patch, +1 when they're cruising, else 0.
+- The level move and rating are computed by the rating system; copy baseline_plan's move. 
+  Your judgement goes into focus_types, difficulty_shift and the message
 - message: one or two friendly sentences to the player about their progress and what's
   next (e.g. what they'll practise). Don't mention scores or internal numbers.
 - Then call propose_plan. If it is rejected, fix the problems and propose again. After it
