@@ -52,6 +52,12 @@ RULES = [
     "Every room has exactly one solution.",
 ]
 
+# NEW ROLES (constants)
+ROLE_RULES = [
+    "Betrayer (tagged): a Mimic that tells the truth.",
+    "Confused (tagged): a Normal chest that lies.",
+]
+
 # Exact meaning of each pattern statement, shown with the rules.
 PATTERN_RULES = [
     "Same row / same column: there are at least 2 mimics, all in one row (or column). "
@@ -281,7 +287,7 @@ def statement_key(stmt: dict) -> tuple:
     tg = sorted(stmt["targets"]) if stmt["type"] in SYMMETRIC else list(stmt["targets"])
     return (stmt["type"], tuple(tg))
 
-# For confused + betrayed roles 
+# For confused + betrayed roles
 
 def statement_fits(stmt, is_mimic, pos, grid=None):
     """Does what the speaker says fit its kind? Normal tells the truth, a Mimic lies;
