@@ -18,7 +18,7 @@ from __future__ import annotations
 
 import itertools
 
-from puzzle import grid_of, statement_text, statement_truth, statement_vars
+from puzzle import grid_of, statement_text, statement_truth, statement_vars, statement_fits
 
 
 def _constraints(room: dict):
@@ -29,7 +29,7 @@ def _constraints(room: dict):
     cons = []
     for s in room["statements"]:
         def check(m, s=s):  # a statement is true exactly when its speaker is Normal
-            return statement_truth(s, m, pos, grid) == (not m[s["speaker"]])
+            return statement_fits(s, m, pos, grid)
         cons.append((statement_vars(s, ids, pos), check, s))
     h = room.get("hints", {})
     if h.get("show_mimic_count"):
@@ -150,6 +150,9 @@ def check_answer(room: dict, answer: dict) -> tuple[bool, str]:
             if s is None:
                 return False, (f"You marked {sum(m.values())} mimic(s), but this room has "
                                f"{room['hints']['mimic_count']}.")
+            if s.get("role"):
+                return False, (f"{s['speaker']} is a {s['role']}, and its statement "
+                               f"\"{statement_text(s)}\" doesn't fit your marks.")
             who = "Normal" if not m[s["speaker"]] else "a Mimic"
             truth = "false" if not m[s["speaker"]] else "true"
             return False, (f"You marked {s['speaker']} as {who}, but its statement "

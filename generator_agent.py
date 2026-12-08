@@ -26,7 +26,7 @@ from dataclasses import dataclass, field
 from puzzle import (ARITY, DIRECTIONS, INSTRUCTIONS, PATTERNS, RULES, RULES_VERSION,
                     SELF_TYPES, STATEMENT_TYPES, count_silent, is_giveaway, is_trap,
                     make_room_id, pick_layout, render, statement_key, statement_text,
-                    statement_truth, statement_fits)
+                    statement_fits)
 from solver import solve_all, solve_with_trace
 
 
@@ -143,21 +143,12 @@ class GeneratorAgent:
         ids = [c["id"] for c in chests]
         others = [i for i in ids if i != speaker]
         by_pos = {(c["row"], c["col"]): c["id"] for c in chests}
-
-        must_be_true = not answer[speaker]
-
-        # Modification 
-        # stmt = {"speaker": speaker, "type": t, "targets": tg}
-        # role = self._roles.get(speaker)
-        # if role:
-        #     stmt["role"] = role
-        # if not statement_fits(stmt, answer, pos, grid):     # was: statement_truth(...) != must_be_true
-        #     continue
-
         grid = (s.rows, s.cols)
         out = []
         role = self._roles.get(speaker)
         for t in s.allowed_types:
+            if role and t in ("is_mimic", "not_mimic"):     # a tagged chest's kind is public
+                continue
             # chests may name themselves in SELF_TYPES ("Chest B and I are the same kind")
             pool = ids if t in SELF_TYPES and s.allow_self else others
             if t == "pattern":
@@ -170,7 +161,9 @@ class GeneratorAgent:
                            and not (t in ("either_one", "same_kind") and a > b)]
             for tg in options:
                 stmt = {"speaker": speaker, "type": t, "targets": tg}
-                if statement_truth(stmt, answer, pos, grid) != must_be_true:
+                if role:
+                    stmt["role"] = role
+                if not statement_fits(stmt, answer, pos, grid):
                     continue
                 key = statement_key(stmt)
                 if key in taken:
@@ -188,8 +181,6 @@ class GeneratorAgent:
                         self._giveaway_cache[ckey] = is_giveaway(stmt, room)
                     if self._giveaway_cache[ckey]:
                         continue
-                if role and t in ("is_mimic", "not_mimic"):
-                    continue
                 out.append(stmt)
         return out
 
@@ -297,7 +288,7 @@ class GeneratorAgent:
             "rules_version": RULES_VERSION,
             "rules": RULES,
             "instructions": INSTRUCTIONS,
-            "meta": {"roles": sorted({st["role"] for st in room["statements"] if st.get("role")})},
+            "meta": {},
         }
         self._giveaway_cache = {}
         stmts = {}
@@ -361,6 +352,7 @@ class GeneratorAgent:
             "skills": types,
             "quiet_room": quiet,
             "trap": trap is not None,
+            "roles": sorted({st["role"] for st in room["statements"] if st.get("role")}),
             "focus_type": s.focus_type,
             "focus_types": s.focus_types,
             "repairs": repairs,

@@ -32,7 +32,7 @@ from typing import Literal
 from puzzle import (PATTERN_RULES, ROLE_RULES, RULES, count_silent, grid_of, neighbours, render,
                     statement_text, statement_truth, statement_vars)
 from solver import (_constraints, analyze_marks, check_answer, names_a_kind, one_step,
-                    solve_all, symbolic_hint)
+                    solve_all, symbolic_hint, statement_fits)
 from generator_agent import GeneratorAgent
 
 
@@ -110,8 +110,12 @@ def check_statement(speaker, assumptions=None, session=None):
     for bits in range(2 ** len(unknown)):
         m = {c: known.get(c, False) for c in ids} | {
             v: bool(bits >> i & 1) for i, v in enumerate(unknown)}
-        t = statement_truth(stmt, m, pos, grid)
+
+        t = statement_fits(stmt, m, pos, grid)
         truths.add(t)
+        if statement_fits(stmt, m, pos, grid):
+            kinds.add("mimic" if m[speaker] else "normal")
+
         if t == (not m[speaker]):
             kinds.add("mimic" if m[speaker] else "normal")
     out = {"speaker": speaker, "says": statement_text(stmt),
