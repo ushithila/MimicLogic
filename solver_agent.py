@@ -29,7 +29,7 @@ import random
 from typing import Literal
 
 # Shared Mimic Logic code (must be next to this notebook)
-from puzzle import (PATTERN_RULES, RULES, count_silent, grid_of, neighbours, render,
+from puzzle import (PATTERN_RULES, ROLE_RULES, RULES, count_silent, grid_of, neighbours, render,
                     statement_text, statement_truth, statement_vars)
 from solver import (_constraints, analyze_marks, check_answer, names_a_kind, one_step,
                     solve_all, symbolic_hint)

@@ -26,7 +26,7 @@ from dataclasses import dataclass, field
 from puzzle import (ARITY, DIRECTIONS, INSTRUCTIONS, PATTERNS, RULES, RULES_VERSION,
                     SELF_TYPES, STATEMENT_TYPES, count_silent, is_giveaway, is_trap,
                     make_room_id, pick_layout, render, statement_key, statement_text,
-                    statement_truth)
+                    statement_truth, statement_fits)
 from solver import solve_all, solve_with_trace
 
 
@@ -57,6 +57,8 @@ class Settings:
     layout: list | None = None          # fixed chest positions [(row, col), ...]
     max_repairs: int = 12
     max_attempts: int = 400
+    role_chance: float = 0.0            # chance a room has betrayer / confused chests
+    roles: list = field(default_factory=lambda: ["betrayer", "confused"])
 
 
 class GeneratorAgent:
@@ -64,6 +66,7 @@ class GeneratorAgent:
         self.rng = random.Random(seed)
         self.level = None
         self._giveaway_cache = {}
+        self._roles = {}
 
     # ---------------------------------------------------------------- DECIDE
     def decide_settings(self, profile: dict | None = None, logic=None) -> Settings:
@@ -91,6 +94,7 @@ class GeneratorAgent:
         settings = Settings(rows=rows, cols=cols, num_chests=n, allowed_types=types,
                             focus_type=weak, show_mimic_count=show, silent_chests=silent,
                             quiet_chance=quiet, trap_chance=trap, minimize=level >= 3)
+        settings.role_chance = 0.6 if level >= 5 else 0.0
         focus = [t for t in profile.get("focus_types") or [] if t in types]
         if focus:
             settings.focus_types = focus
@@ -104,6 +108,7 @@ class GeneratorAgent:
             settings.varied_layout = logic.on["layout"]
             settings.quiet_chance *= logic.on["quiet"]
             settings.trap_chance *= logic.on["trap"]
+            settings.role_chance *= logic.on["roles"]
             if not logic.on["hidden_count"]:
                 settings.show_mimic_count = True
             if settings.focus_type not in settings.allowed_types:
@@ -138,9 +143,20 @@ class GeneratorAgent:
         ids = [c["id"] for c in chests]
         others = [i for i in ids if i != speaker]
         by_pos = {(c["row"], c["col"]): c["id"] for c in chests}
+
         must_be_true = not answer[speaker]
+
+        # Modification 
+        # stmt = {"speaker": speaker, "type": t, "targets": tg}
+        # role = self._roles.get(speaker)
+        # if role:
+        #     stmt["role"] = role
+        # if not statement_fits(stmt, answer, pos, grid):     # was: statement_truth(...) != must_be_true
+        #     continue
+
         grid = (s.rows, s.cols)
         out = []
+        role = self._roles.get(speaker)
         for t in s.allowed_types:
             # chests may name themselves in SELF_TYPES ("Chest B and I are the same kind")
             pool = ids if t in SELF_TYPES and s.allow_self else others
@@ -172,6 +188,8 @@ class GeneratorAgent:
                         self._giveaway_cache[ckey] = is_giveaway(stmt, room)
                     if self._giveaway_cache[ckey]:
                         continue
+                if role and t in ("is_mimic", "not_mimic"):
+                    continue
                 out.append(stmt)
         return out
 
@@ -257,7 +275,17 @@ class GeneratorAgent:
         quiet = s.show_mimic_count and self.rng.random() < s.quiet_chance
         if quiet:                                   # 'quiet room': only 2 chests speak
             n_silent = len(speakers) - 2
+
+        # Modify for the two roles     
         silent = set(self.rng.sample(speakers, min(n_silent, len(speakers) - 1)))
+        self._roles = {}                            # speaker -> "betrayer" | "confused"
+        if self.rng.random() < s.role_chance:
+            talkers = [c for c in speakers if c not in silent]
+            for role, want_mimic in (("betrayer", True), ("confused", False)):
+                pool = [c for c in talkers if answer[c] == want_mimic and c not in self._roles]
+                if pool and role in s.roles:
+                    self._roles[self.rng.choice(pool)] = role
+        
         room = {
             "id": make_room_id(self.level),
             "grid": {"rows": s.rows, "cols": s.cols},
@@ -269,7 +297,7 @@ class GeneratorAgent:
             "rules_version": RULES_VERSION,
             "rules": RULES,
             "instructions": INSTRUCTIONS,
-            "meta": {},
+            "meta": {"roles": sorted({st["role"] for st in room["statements"] if st.get("role")})},
         }
         self._giveaway_cache = {}
         stmts = {}

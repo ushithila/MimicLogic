@@ -52,12 +52,6 @@ RULES = [
     "Every room has exactly one solution.",
 ]
 
-# NEW ROLES (constants)
-ROLE_RULES = [
-    "Betrayer (tagged): a Mimic that tells the truth.",
-    "Confused (tagged): a Normal chest that lies.",
-]
-
 # Exact meaning of each pattern statement, shown with the rules.
 PATTERN_RULES = [
     "Same row / same column: there are at least 2 mimics, all in one row (or column). "
@@ -67,6 +61,13 @@ PATTERN_RULES = [
     "L shape: exactly 3 mimics, filling 3 of the 4 cells of a 2x2 square.",
     "No two mimics next to each other: no mimic is directly left, right, above or below "
     "another mimic.",
+]
+
+# NEW ROLES (constants)
+ROLE_RULES = [
+    "Special chests are tagged next to their statement, and they break the rules above.",
+    "Betrayer (tagged): a Mimic that tells the truth.",
+    "Confused (tagged): a Normal chest that lies.",
 ]
 
 INSTRUCTIONS = [
@@ -390,11 +391,13 @@ def mimic_label(room: dict) -> str:
     return f"Mimics: ???  ({line})"
 
 
-def rules_text(show_patterns: bool = True) -> list[str]:
+def rules_text(show_patterns: bool = True, show_roles: bool = False) -> list[str]:
     """The rules shown to players. Pattern definitions only once patterns are unlocked."""
     lines = ["RULES"] + [f"  - {r}" for r in RULES]
     if show_patterns:
         lines += ["", "PATTERNS"] + [f"  - {r}" for r in PATTERN_RULES]
+    if show_roles:
+        lines += ["", "SPECIAL CHESTS"] + [f"  - {r}" for r in ROLE_RULES]
     lines += ["", "HOW TO PLAY"] + [f"  {i}. {s}" for i, s in enumerate(INSTRUCTIONS, 1)]
     return lines
 
@@ -404,7 +407,8 @@ def render(room: dict, show_rules: bool = True, title: str | None = None) -> str
     show_rules: include the rules first. title: header line (default 'ROOM <id>')."""
     rows, cols = room["grid"]["rows"], room["grid"]["cols"]
     at = {(c["row"], c["col"]): c["id"] for c in room["chests"]}
-    lines = rules_text() + [""] if show_rules else []
+    show_roles = any(s.get("role") for s in room["statements"])
+    lines = rules_text(show_roles=show_roles) + [""] if show_rules else []
     lines += [title or f"ROOM {room['id']}", mimic_label(room), ""]
     for r in range(rows):
         lines.append("    " + "   ".join(f"[{at[(r, c)]}]" if (r, c) in at else " . "
@@ -413,5 +417,6 @@ def render(room: dict, show_rules: bool = True, title: str | None = None) -> str
     said = {s["speaker"]: s for s in room["statements"]}
     for c in room["chests"]:
         s = said.get(c["id"])
-        lines.append(f"  {c['id']}: " + (f"\"{statement_text(s)}\"" if s else "(says nothing)"))
+        tag = f"[{s['role'].title()}] " if s and s.get("role") else ""
+        lines.append(f"  {c['id']}: " + tag + (f"\"{statement_text(s)}\"" if s else "(says nothing)"))
     return "\n".join(lines)
