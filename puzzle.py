@@ -281,6 +281,19 @@ def statement_key(stmt: dict) -> tuple:
     tg = sorted(stmt["targets"]) if stmt["type"] in SYMMETRIC else list(stmt["targets"])
     return (stmt["type"], tuple(tg))
 
+# For confused + betrayed roles 
+
+def statement_fits(stmt, is_mimic, pos, grid=None):
+    """Does what the speaker says fit its kind? Normal tells the truth, a Mimic lies;
+    a betrayer is a Mimic that tells the truth; a confused chest is Normal but lies."""
+    mimic = is_mimic[stmt["speaker"]]
+    truth = statement_truth(stmt, is_mimic, pos, grid)
+    role = stmt.get("role")
+    if role == "betrayer":
+        return mimic and truth
+    if role == "confused":
+        return not mimic and not truth
+    return truth == (not mimic)
 
 def giveaway_reveals(stmt: dict, room: dict) -> list[str]:
     """The chests a statement settles on its own (with the mimic-count hint), whichever
@@ -294,7 +307,7 @@ def giveaway_reveals(stmt: dict, room: dict) -> list[str]:
       a Normal speaker means C is the mimic, and a Mimic speaker means both are, so C
       is a mimic whatever the speaker is).
     'I am not a mimic' (the trap) is never a giveaway: any chest can say it."""
-    if is_trap(stmt):
+    if is_trap(stmt) or stmt.get("role"):
         return []
     ids = [c["id"] for c in room["chests"]]
     pos = {c["id"]: (c["row"], c["col"]) for c in room["chests"]}
