@@ -30,9 +30,9 @@ from typing import Literal
 
 # Shared Mimic Logic code (must be next to this notebook)
 from puzzle import (PATTERN_RULES, ROLE_RULES, RULES, count_silent, grid_of, neighbours, render,
-                    statement_text, statement_truth, statement_vars)
+                    statement_text, statement_truth, statement_vars, statement_fits)
 from solver import (_constraints, analyze_marks, check_answer, names_a_kind, one_step,
-                    solve_all, symbolic_hint, statement_fits)
+                    solve_all, symbolic_hint)
 from generator_agent import GeneratorAgent
 
 
@@ -66,6 +66,9 @@ def _read_assumptions(room, assumptions):
             errors.append(f"{chest}: use 'mimic' or 'normal', not '{kind}'.")
         else:
             known[chest] = kind == "mimic"
+    for s in room["statements"]:
+        if s.get("role"):
+            known.setdefault(s["speaker"], s["role"] == "betrayer")
     return known, errors
 
 def _clue(s):
@@ -79,14 +82,15 @@ def get_room(session=None):
     speakers = {s["speaker"] for s in room["statements"]}
     h = room["hints"]
     rules = list(RULES)
-    if any(s["type"] == "pattern" for s in room["statements"]):
-        rules += PATTERN_RULES
+    if any(s.get("role") for s in room["statements"]):
+        rules += ROLE_RULES
     return {
         "grid": f"{rows} rows x {cols} columns (row 0 is the top, column 0 the left)",
         "chests": [{"id": c["id"], "row": c["row"], "col": c["col"],
                     "next_to": neighbours(c["id"], pos)} for c in room["chests"]],
-        "statements": [{"speaker": s["speaker"], "says": statement_text(s)}
-                       for s in room["statements"]],
+        "statements": [{"speaker": s["speaker"], "says": statement_text(s),
+                    **({"role": s["role"]} if s.get("role") else {})}
+                    for s in room["statements"]],
         "silent_chests": [c for c in _ids(room) if c not in speakers],
         "mimic_count": h["mimic_count"] if h["show_mimic_count"] else "hidden (at least 1)",
         "rules": rules,
@@ -111,13 +115,11 @@ def check_statement(speaker, assumptions=None, session=None):
         m = {c: known.get(c, False) for c in ids} | {
             v: bool(bits >> i & 1) for i, v in enumerate(unknown)}
 
-        t = statement_fits(stmt, m, pos, grid)
+        t = statement_truth(stmt, m, pos, grid)
         truths.add(t)
-        if statement_fits(stmt, m, pos, grid):
+        if statement_fits(stmt, m, pos, grid):          # was: if t == (not m[speaker]):
             kinds.add("mimic" if m[speaker] else "normal")
 
-        if t == (not m[speaker]):
-            kinds.add("mimic" if m[speaker] else "normal")
     out = {"speaker": speaker, "says": statement_text(stmt),
            "statement_is": ("true" if truths == {True} else "false" if truths == {False}
                             else "not settled yet"),
@@ -323,13 +325,17 @@ else:
 SOLVER_PROMPT = '''You are an expert player of Mimic Logic, solving a room step by step.
 Every chest is Normal (always tells the truth) or a Mimic (always lies). Chests that say
 nothing could be either kind. Your job: find which chests are mimics, using only the clues.
-You can't see the answer, and you must not guess.
+You can't see the answer, and you must not guess. Some statements have a "role" tag. A betrayer 
+is a Mimic that tells the truth; a confused chest is Normal but lies. So a tagged chest's kind is 
+known from its tag (betrayer = Mimic, confused = Normal). Put those facts in your assumptions from 
+the start.
 
 How to work:
 - Before each tool call, write one short sentence saying what you are doing and why.
 - Call get_room first.
-- Call assume with what you know (start with {}). It returns ONE round of new facts. Add
-  them to your assumptions and call assume again, until nothing new follows.
+- Call assume with what you know (start with the tagged chests' kinds, or {} if there are
+  none). It returns ONE round of new facts. Add them to your assumptions and call assume
+  again, until nothing new follows.
 - When nothing new follows and chests are still unknown, SUPPOSE one chest's kind (pick a
   chest that many statements mention), add it to the assumptions, and keep calling assume.
   If you reach a contradiction, the supposition was wrong: that chest is the other kind,
@@ -345,7 +351,9 @@ How to work:
 
 HINT_PROMPT = '''You help a player who is stuck on a Mimic Logic room. Every chest is Normal
 (always tells the truth) or a Mimic (always lies); chests that say nothing could be either.
-The player has marked some chests with what they think, and asked for a hint.
+The player has marked some chests with what they think, and asked for a hint. Some statements have 
+a "role" tag: a betrayer is a Mimic that tells the truth, a confused chest is Normal but lies. 
+The tag tells the player that chest's kind.
 
 How to work:
 - Call get_room, then analyze_marks: it tells you what the player's marks show about their
