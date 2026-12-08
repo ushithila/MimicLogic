@@ -63,6 +63,12 @@ def solve_with_trace(room: dict) -> dict:
 
     def kind(v):
         return "a Mimic" if v else "Normal"
+    
+    seed = {}
+    for s in room["statements"]:
+        if s.get("role"):
+            seed[s["speaker"]] = s["role"] == "betrayer"      # betrayer = Mimic, confused = Normal
+            trace.append(f"{s['speaker']} is tagged {s['role'].title()}, so it is {kind(seed[s['speaker']])}.")
 
     def label(s):
         return f"{s['speaker']}'s statement" if s else "the mimic-count hint"
@@ -135,7 +141,7 @@ def solve_with_trace(room: dict) -> dict:
             if len(solutions) > 1:
                 return
 
-    search({}, 0)
+    search(dict(seed), 0)
     return {"solutions": solutions, "trace": trace, **stats}
 
 
