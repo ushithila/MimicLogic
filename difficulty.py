@@ -11,7 +11,10 @@ Replaces the fixed levels 1-5 with a continuous skill RATING that has no ceiling
            Which dials turn up, and in what order, is random every room.
 
 Two things are deliberately NOT random:
-  * which clue types are available (UNLOCK_AT): the old level 1-4 teaching order stays;
+  * which skills are available: the old level 1-4 teaching order stays (UNLOCK_AT); the
+    hidden mimic count and the special chests unlock by rating (EXTRA_UNLOCK_AT), and
+    the five statement types from the dataset analysis unlock from the player's skill
+    bars (BAR_UNLOCKS);
   * the chest count never exceeds MAX_CHESTS (9, a full 3x3 grid).
 
 Once every dial is at its maximum (rating about CAPACITY), the recipe can't get harder.
@@ -37,12 +40,49 @@ UNLOCK_AT = {
     "if_then": 3, "next_to": 3,
     "pattern": 4,
 }
-COMPOUND = ("either_one", "same_kind", "if_then", "next_to", "pattern")
+COMPOUND = ("either_one", "same_kind", "if_then", "next_to", "pattern",
+            "both", "neither", "at_least_one", "not_both", "x_not_y")
+
+# Skills that aren't statement types, by rating.
+EXTRA_UNLOCK_AT = {"hidden_count": 4, "betrayer": 5, "confused": 5}
+EXTRAS = tuple(EXTRA_UNLOCK_AT)
+
+# New statement types unlock when the player is good at a related type:
+# type -> (related types, skill bar needed on any of them). Both / Neither build on
+# "exactly one" and "same kind"; At least one / Not both are if-thens in disguise;
+# "X is a mimic but Y is not" builds on Both / Neither.
+BAR_UNLOCKS = {
+    "both":         (("either_one", "same_kind"), 30),
+    "neither":      (("either_one", "same_kind"), 30),
+    "at_least_one": (("if_then",), 40),
+    "not_both":     (("if_then",), 40),
+    "x_not_y":      (("both", "neither"), 40),
+    # special-chest counts that may be off by 1, once the player handles special chests
+    "fuzzy_counts": (("betrayer", "confused"), 40),
+}
 
 
 def types_at(rating: float) -> list[str]:
-    """Clue types unlocked at this rating."""
+    """Clue types unlocked at this rating (the rating-only ones)."""
     return [t for t, at in UNLOCK_AT.items() if rating >= at]
+
+
+def unlocked_skills(rating: float, bars: dict | None = None) -> list[str]:
+    """Every skill available at this rating with these skill bars: statement types
+    (by rating, then by bars), the hidden mimic count and the special chests."""
+    bars = bars or {}
+    out = types_at(rating)
+    out += [x for x, at in EXTRA_UNLOCK_AT.items() if rating >= at]
+    if "betrayer" in out or "confused" in out:   # honesty statements come with special chests
+        out += ["truth_teller", "liar"]
+    changed = True
+    while changed:                      # x_not_y needs both/neither unlocked first
+        changed = False
+        for t, (needs, bar) in BAR_UNLOCKS.items():
+            if t not in out and any(n in out and bars.get(n, 0) >= bar for n in needs):
+                out.append(t)
+                changed = True
+    return out
 
 
 # --------------------------------------------------------------------------
@@ -65,7 +105,7 @@ AXES = [
     Axis("self_talk", 2, 0.3, 3.0, "chests talk about themselves more often"),
     Axis("decoys",    2, 0.3, 3.0, "quiet rooms and 'I am not a mimic' trap chests"),
     Axis("tight",     2, 0.65, 3.0, "strip spare clues (1: some, 2: down to about 3 clues)"),
-    Axis("hidden",    2, 0.65, 5.0, "chance the mimic count is hidden (0, 40%, 80%)"),
+    Axis("hidden",    2, 0.65, 4.0, "chance the mimic count is hidden (0, 40%, 80%)"),
 ]
 # The rating at which every dial is at its maximum.
 CAPACITY = MIN_RATING + sum(a.steps * a.cost for a in AXES)

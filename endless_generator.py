@@ -23,16 +23,22 @@ from __future__ import annotations
 import argparse
 import time
 
-from difficulty import (COMPOUND, SHIFT_STEP, STRETCH, MAX_CHESTS, overflow, recipe,
-                        settings_fields)
+from difficulty import (COMPOUND, EXTRAS, SHIFT_STEP, STRETCH, MAX_CHESTS, overflow, recipe,
+                        settings_fields, unlocked_skills)
 from generator_agent import GeneratorAgent, Settings
-from puzzle import count_silent, is_trap, render
+from puzzle import STATEMENT_TYPES, count_silent, is_trap, render
 
 # How much each ingredient adds to a room's measured difficulty. Tune with the CLI.
 W = {"base": 0.3, "chest": 0.6, "silent": 0.4, "depth": 1.0, "splits": 0.1,
-     "types": 0.5, "hidden": 0.6}
+     "types": 0.5, "hidden": 0.6, "special": 0.3}
 TYPE_WEIGHT = {"is_mimic": 0.0, "not_mimic": 0.0, "either_one": 0.15, "same_kind": 0.15,
-               "next_to": 0.25, "if_then": 0.3, "pattern": 0.35}
+               "next_to": 0.25, "if_then": 0.3, "pattern": 0.35,
+               "both": 0.1, "neither": 0.1, "x_not_y": 0.2, "at_least_one": 0.3,
+               "not_both": 0.3, "truth_teller": 0.2, "liar": 0.2}
+ROLE_CHANCE = 0.5       # share of rooms with special chests once they are unlocked
+FOCUS_HIDDEN = 0.8      # chance the count is hidden while the player practises it
+FUZZY_MIN = 5           # fewest chests in a room whose counts may be off by 1
+FOCUS_MISS = 1.0        # penalty per practised statement type missing from a candidate
 
 BASE_TRIES = 6          # candidate rooms per request ...
 EXTRA_TRIES = 4         # ... plus this many per rating point past CAPACITY
@@ -55,11 +61,20 @@ def measure(room: dict) -> float:
              + W["depth"] * m.get("assumption_depth", 0)
              + W["splits"] * m.get("case_splits", 0)
              + W["types"] * sum(TYPE_WEIGHT.get(s["type"], 0.0) for s in spoken)
-             + (0.0 if room["hints"]["show_mimic_count"] else W["hidden"]))
+             + (0.0 if room["hints"]["show_mimic_count"] else W["hidden"])
+             + W["special"] * len(room.get("roles") or {}))
     return round(score, 2)
 
 
-def build_settings(fields: dict, focus_types, logic, focus_weight=None, rating=0.0) -> Settings:
+def build_settings(fields: dict, focus_types, logic, focus_weight=None, rating=0.0,
+                   unlocked=None, rng=None, role_room=None, fuzzy_roll=None) -> Settings:
+    """Generator settings from the dials. unlocked: the player's unlocked skills (from
+    the Player Tracker; None means what the rating alone unlocks). focus_types may
+    include statement types and the extra skills (hidden_count, betrayer, confused)."""
+    unlocked = list(unlocked) if unlocked is not None else unlocked_skills(rating)
+    fields = dict(fields, allowed_types=[t for t in unlocked if t in STATEMENT_TYPES]
+                  or list(fields["allowed_types"]))
+    focus_types = list(focus_types or [])
     s = Settings(rows=fields["rows"], cols=fields["cols"], num_chests=fields["num_chests"],
                  allowed_types=list(fields["allowed_types"]),
                  silent_chests=fields["silent"], show_mimic_count=fields["show_mimic_count"],
@@ -76,9 +91,41 @@ def build_settings(fields: dict, focus_types, logic, focus_weight=None, rating=0
         s.trap_chance *= logic.on["trap"]
         if not logic.on["hidden_count"]:
             s.show_mimic_count = True
-    if rating >= 5 and (logic is None or logic.on["roles"]):
-        s.role_chance = 0.6                     # betrayer / confused chests, from rating 5
-    focus = [t for t in focus_types or [] if t in s.allowed_types]
+    roles_on = logic is None or logic.on.get("roles", True)
+    hidden_on = logic is None or logic.on.get("hidden_count", True)
+    s.roles = [r for r in ("betrayer", "confused") if r in unlocked] if roles_on else []
+    s.role_chance = ROLE_CHANCE if s.roles else 0.0
+    s.want_roles = [r for r in s.roles if r in focus_types] or None
+    if "fuzzy_counts" in focus_types and "fuzzy_counts" in unlocked and s.roles:
+        s.want_roles = s.want_roles or list(s.roles)     # practising fuzzy counts
+    if role_room is not None and s.roles and not s.want_roles:
+        # decided once per room (not per candidate), so the closest-difficulty pick
+        # can't keep choosing plain candidates over special-chest ones
+        if role_room:
+            s.want_roles = list(s.roles)
+        else:
+            s.roles, s.role_chance = [], 0.0
+    # counts off by 1: a skill of its own, only in rooms of FUZZY_MIN+ chests (in smaller
+    # rooms counts that may be off by 1 barely pin anything down)
+    if ("fuzzy_counts" in focus_types and "fuzzy_counts" in unlocked and s.roles
+            and s.num_chests < FUZZY_MIN):     # practising fuzzy counts: a big enough room
+        s.num_chests = FUZZY_MIN
+        if s.rows * s.cols < s.num_chests:
+            s.rows, s.cols = 2, 3
+        s.silent_chests = min(s.silent_chests, 1)
+    fuzzy = ("fuzzy_counts" in unlocked and s.num_chests >= FUZZY_MIN and rng is not None
+             and ("fuzzy_counts" in focus_types
+                  or (fuzzy_roll if fuzzy_roll is not None else rng.random() < 0.5)))
+    s.count_slack = 1 if fuzzy else 0
+    if fuzzy:                                   # fuzzy counts need the (fuzzy) mimic count
+        s.show_mimic_count = True
+    if "fuzzy_counts" in focus_types and s.roles:
+        s.want_roles = s.want_roles or list(s.roles)
+    if "hidden_count" not in unlocked or not hidden_on:
+        s.show_mimic_count = True
+    elif "hidden_count" in focus_types and rng is not None and rng.random() < FOCUS_HIDDEN:
+        s.show_mimic_count = False              # the player is practising hidden counts
+    focus = [t for t in focus_types if t in s.allowed_types]
     if focus:                                   # the Player Tracker's practice types
         s.focus_types = focus
         if focus_weight:                        # stronger after a streak of right answers
@@ -91,7 +138,7 @@ def build_settings(fields: dict, focus_types, logic, focus_weight=None, rating=0
 
 def generate_for_rating(rating: float, logic=None, focus_types=None, shift: int = 0,
                         agent: GeneratorAgent | None = None, seconds: float = 3.0,
-                        focus_weight: float | None = None) -> dict:
+                        focus_weight: float | None = None, unlocked=None) -> dict:
     """A uniquely solvable room for a player at `rating`. `seconds` is a soft time limit
     once a first room exists (a single candidate is never cut short)."""
     global _AGENT
@@ -108,12 +155,14 @@ def generate_for_rating(rating: float, logic=None, focus_types=None, shift: int 
 
     best = best_levels = best_miss = None
     built = fails = 0
+    role_room = rng.random() < ROLE_CHANCE
+    fuzzy_roll = rng.random() < 0.5            # once per room, like role_room
     while built < tries and fails < MAX_FAILS * 4:
         if time.monotonic() > (deadline if best is not None else hard):
             break
         levels = recipe(budget, rating, rng)
         s = build_settings(settings_fields(levels, rating, rng), focus_types, logic,
-                           focus_weight, rating)
+                           focus_weight, rating, unlocked, rng, role_room, fuzzy_roll)
         if not s.allowed_types:
             raise RuntimeError("No clue types are switched on.")
         room = None
@@ -127,10 +176,13 @@ def generate_for_rating(rating: float, logic=None, focus_types=None, shift: int 
                 budget = max(1.0, budget - 1.0)
             continue
         built += 1
-        miss = abs(measure(room) - target)
+        # a practised statement type missing from the room counts like a difficulty miss
+        missing = [t for t in (s.focus_types or [])
+                   if t not in {st["type"] for st in room["statements"]}]
+        miss = abs(measure(room) - target) + FOCUS_MISS * len(missing)
         if best is None or miss < best_miss:
             best, best_levels, best_miss = room, levels, miss
-            if miss <= TOLERANCE:
+            if miss <= TOLERANCE or s.count_slack:  # fuzzy-count rooms are slow: take the first
                 break
 
     if best is None:                            # last resort: the old level tables

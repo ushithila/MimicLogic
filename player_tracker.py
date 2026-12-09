@@ -30,8 +30,8 @@ import random
 import re
 from dataclasses import asdict, dataclass, field
 
-from difficulty import (MIN_RATING, SHIFT_STEP, STRETCH, k_factor, next_rating, expected,
-                        types_at)
+from difficulty import (EXTRAS, MIN_RATING, SHIFT_STEP, STRETCH, k_factor, next_rating,
+                        expected, unlocked_skills)
 from puzzle import room_skills
 
 MIN_LEVEL = 1
@@ -41,14 +41,33 @@ TYPE_NAMES = {
     "is_mimic": '"Chest X is a mimic"', "not_mimic": '"Chest X is not a mimic"',
     "either_one": '"Exactly one of..."', "same_kind": '"...are the same kind"',
     "if_then": '"If ... then ..."', "next_to": '"...is next to a mimic"',
-    "pattern": "pattern statements",
+    "pattern": "pattern",
+    "both": '"...are both mimics"', "neither": '"Neither ... nor ..."',
+    "at_least_one": '"At least one of..."', "not_both": '"...are not both mimics"',
+    "x_not_y": '"X is a mimic, but Y is not"',
+    "truth_teller": '"Chest X is a truth-teller"', "liar": '"Chest X is a liar"',
+    # skills that aren't statement types
+    "hidden_count": "hidden mimic count", "betrayer": "Betrayers", "confused": "Confused chests",
+    "fuzzy_counts": "counts off by 1",
 }
+# How the practice message names each skill ("The next rooms include more ...").
+PRACTICE_NAMES = {"hidden_count": "rooms with a hidden mimic count",
+                  "betrayer": "Betrayers", "confused": "Confused chests",
+                  "fuzzy_counts": "rooms whose counts may be off by 1"}
 
 WINDOW = 3                 # recent rooms looked at for the difficulty shift
 SKILL_GAIN = 25       # points a clean solve spreads over a room's statement types
 SKILL_LOSS = 25       # points a wrong answer takes away, spread the same way
 UNBLAMED = 0.3        # blame share for types a wrong answer didn't break
-PRACTISE_BELOW = 70   # a bar at or above this counts as learned
+PRACTISE_BELOW = 70   # a bar at or above this counts as learned ("bars" mode)
+# How the tracker picks what to practise: "performance" (what the player does worse with)
+# or "bars" (the lowest skill bars; bars mostly measure how much practice a skill has had).
+FOCUS_MODE = "performance"
+RECENT = 60           # rooms looked at to judge performance per skill
+MIN_ROOMS = 3         # rooms with a skill before its performance is judged
+MISREAD_WEIGHT = 0.5  # how much "wrong answers keep breaking it" counts
+WEAK_ABOVE = 0.05     # how much worse than usual counts as a weakness
+NEW_BELOW = 30        # a skill with a bar under this is new and gets practice
 
 def room_score(entry: dict) -> float | None:
     """0 to 1 for one answered room: a clean solve is 1, hints lower it, a wrong
@@ -90,6 +109,7 @@ class Plan:
     source: str = "symbolic"           # "symbolic" or "agent"
     rating: float | None = None        # the rating for the next room
     focus_weight: float | None = None   # how strongly the generator favours focus_types
+    unlocked: list | None = None       # skills available in the next room (None: by rating)
 
     def __post_init__(self):
         if self.rating is None:
@@ -115,6 +135,7 @@ class PlayerTracker:
         self.plan = Plan("stay", int(level), rating=start)
         self._rated = None                     # the entry the rating already includes
         self.skills = {t: 0.0 for t in TYPE_NAMES}
+        self._streak_base = (0, 0)             # (demo streak, rooms played when it was set)
 
     @property
     def level(self) -> int:
@@ -221,13 +242,25 @@ class PlayerTracker:
             self.skills[t] = max(0.0, min(100.0, self.skills[t] + delta))
 
     def streak(self) -> int:
-        """Right answers in a row, this game."""
+        """Right answers in a row, this game (plus a streak set in demo mode, until the
+        next wrong answer)."""
+        bonus, since = self._streak_base
         n = 0
-        for e in reversed(self.run):
+        for e in reversed(self.run[since:]):    # answers since the demo streak was set
+            if not e.get("correct"):
+                return n
+            n += 1
+        if bonus:
+            return n + bonus
+        for e in reversed(self.run[:since]):
             if not e.get("correct"):
                 break
             n += 1
         return n
+
+    def set_streak(self, n: int):
+        """Demo: pretend the player has n right answers in a row."""
+        self._streak_base = (max(0, int(n)), len(self.run))
 
     # ------------------------------------------------------------- decisions
     def add(self, entry: dict):
@@ -262,6 +295,7 @@ class PlayerTracker:
                     rating=new)
         plan.message = self.message(plan)
         plan.focus_weight = min(8.0, 2.0 + self.streak())
+        plan.unlocked = self._unlocked(new)
         return plan
 
     def possible_levels(self) -> list[int]:
@@ -313,14 +347,22 @@ class PlayerTracker:
         return new, [why]
 
     def _unlocked(self, rating: float) -> list[str]:
-        types = types_at(rating)
+        """Skills available at this rating with the current skill bars, minus anything
+        switched off."""
+        types = unlocked_skills(rating, self.skills)
         if self.allowed_types is not None:
             on = set(self.allowed_types())
             types = [t for t in types if t in on]
         return types
 
     def _focus(self, rating: float):
-        """The two unlocked types with the lowest skill bars (under PRACTISE_BELOW)."""
+        """What the next rooms practise (at most two skills).
+        FOCUS_MODE "performance": first the skills the player does WORSE with than usual
+        (rooms with the skill score lower than similar rooms without it, and wrong answers
+        keep breaking it), then a new skill that still needs practice (bar under
+        NEW_BELOW). "bars": simply the two lowest skill bars."""
+        if FOCUS_MODE == "performance":
+            return self._focus_performance(rating)
         low = sorted((self.skills[t], t) for t in self._unlocked(rating)
                      if t in self.skills and self.skills[t] < PRACTISE_BELOW)
         focus = [t for _, t in low[:2]]
@@ -328,6 +370,30 @@ class PlayerTracker:
             return [], []
         return focus, ["Practise: " + ", ".join(
             f"{t} (skill {self.skills[t]:.0f}/100)" for t in focus) + "."]
+
+    def _focus_performance(self, rating: float):
+        unlocked = [t for t in self._unlocked(rating) if t in self.skills]
+        stats = self.type_skill(self.history[-RECENT:])
+        weak = []
+        for t in unlocked:
+            d = stats.get(t)
+            if not d or d["rooms"] < MIN_ROOMS:
+                continue
+            score = -d["vs_level"] + MISREAD_WEIGHT * d["misread_rate"]
+            if score > WEAK_ABOVE:
+                weak.append((score, t))
+        weak.sort(reverse=True)
+        focus = [t for _, t in weak[:2]]
+        why = [f"{t}: scores {-stats[t]['vs_level']:.2f} below usual, misread rate "
+               f"{stats[t]['misread_rate']:.2f}" for t in focus]
+        new = sorted((self.skills[t], t) for t in unlocked
+                     if t not in focus and self.skills[t] < NEW_BELOW)
+        for bar, t in new[:2 - len(focus)]:
+            focus.append(t)
+            why.append(f"{t}: new, skill {bar:.0f}/100")
+        if not focus:
+            return [], []
+        return focus, ["Practise: " + "; ".join(why) + "."]
 
     def _shift(self):
         """A short-term nudge on top of the rating: a step easier after a rough patch,
@@ -358,9 +424,11 @@ class PlayerTracker:
             text = f"Staying at level {plan.level}: the next room eases off a little."
         else:
             text = f"Staying at level {plan.level}."
-        if plan.focus_types:
-            names = " and ".join(TYPE_NAMES.get(t, t) for t in plan.focus_types)
-            text += f" The next rooms include more {names} clues, to practise them."
+        clues = [TYPE_NAMES.get(t, t) for t in plan.focus_types if t not in PRACTICE_NAMES]
+        other = [PRACTICE_NAMES[t] for t in plan.focus_types if t in PRACTICE_NAMES]
+        parts = ([" and ".join(clues) + " clues"] if clues else []) + other
+        if parts:
+            text += f" The next rooms include more {' and '.join(parts)}, to practise them."
         return text
 
     @staticmethod

@@ -5,3 +5,4 @@ __pycache__/
 room_bank_*.json
 game_log.jsonl
 logic_settings.json
+kk_data/

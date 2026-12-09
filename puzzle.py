@@ -29,7 +29,8 @@ from typing import Callable
 # older version (e.g. in the room bank) are discarded instead of being shown.
 #   1: first version
 #   2: "diagonal" means a complete edge-to-edge diagonal; no giveaway or duplicate statements
-RULES_VERSION = 4
+RULES_VERSION = 5
+#   5: hidden Betrayer/Confused roles with counts; five new statement types
 
 
 def make_room_id(level: int | None = None) -> str:
@@ -41,11 +42,18 @@ def make_room_id(level: int | None = None) -> str:
 # FOR EXPERIENCE TRACKING (counts condition in a room)
 def room_skills(room: dict) -> dict:
     """How much of each condition a room has: statements per type (the trap says
-    nothing, so it doesn't count)."""
+    nothing, so it doesn't count), plus the extra skills: a hidden mimic count and
+    each Betrayer or Confused chest."""
     out = {}
     for s in room["statements"]:
         if not is_trap(s):
             out[s["type"]] = out.get(s["type"], 0) + 1
+    if not room["hints"].get("show_mimic_count"):
+        out["hidden_count"] = 2                    # weighs like two statements
+    for role in (room.get("roles") or {}).values():
+        out[role] = out.get(role, 0) + 1.5
+    if room["hints"].get("slack"):
+        out["fuzzy_counts"] = 1.5
     return out
 
 # --------------------------------------------------------------------------
@@ -73,12 +81,18 @@ PATTERN_RULES = [
     "another mimic.",
 ]
 
-# NEW ROLES (constants)
+# Special chests (Betrayer / Confused). They are NOT marked: the room only says how
+# many there are, and every count may be off by 1.
 ROLE_RULES = [
-    "Special chests are tagged next to their statement, and they break the rules above.",
-    "Betrayer (tagged): a Mimic that tells the truth.",
-    "Confused (tagged): a Normal chest that lies.",
+    "Some rooms have special chests. Nothing marks them; the room only gives counts.",
+    "A Betrayer is a Mimic that tells the truth. It counts as a mimic: don't open it.",
+    "A Confused chest is Normal (safe to open) but lies.",
+    "Silent chests are never special: they are Normal or Mimic.",
+    "The Mimics count includes Betrayers.",
+    "When a room says \"each may be off by 1\", every count is right or 1 too high or too low.",
+    "A truth-teller is a Normal chest or a Betrayer; a liar is a Mimic or a Confused chest.",
 ]
+ROLES = ("betrayer", "confused")
 
 INSTRUCTIONS = [
     "Read every chest's statement.",
@@ -145,11 +159,19 @@ PATTERNS: dict[str, tuple[Callable, str]] = {
 # --------------------------------------------------------------------------
 
 STATEMENT_TYPES = ["is_mimic", "not_mimic", "either_one", "if_then", "same_kind",
-                   "next_to", "pattern"]
+                   "next_to", "pattern",
+                   # from the Knights and Knaves dataset analysis (analysis/kk_analysis.py)
+                   "both", "neither", "at_least_one", "not_both", "x_not_y",
+                   # only in rooms with special chests: about honesty, not kind
+                   "truth_teller", "liar"]
+NEW_TYPES = ["both", "neither", "at_least_one", "not_both", "x_not_y"]
+HONESTY_TYPES = ["truth_teller", "liar"]   # "Chest X is a truth-teller." / "... a liar."
 
 # How many chest targets each type takes (pattern takes a shape name instead).
 ARITY = {"is_mimic": 1, "not_mimic": 1, "either_one": 2,
-         "if_then": 2, "same_kind": 2, "next_to": 1, "pattern": 0}
+         "if_then": 2, "same_kind": 2, "next_to": 1, "pattern": 0,
+         "both": 2, "neither": 2, "at_least_one": 2, "not_both": 2, "x_not_y": 2,
+         "truth_teller": 1, "liar": 1}
 
 # A chest may name itself in these types ("Chest B and I are the same kind",
 # "I am next to a mimic"). "I am a mimic" is impossible for Normal and Mimic chests,
@@ -170,7 +192,20 @@ LEVEL_UNLOCKS = {
          "self"),
         ("Quiet rooms: sometimes only two chests speak", "quiet")],
     4: [("Patterns (rows, columns, diagonals, L shapes, no two side by side)", "pattern")],
-    5: [("The mimic count is hidden", "hidden_count")],
+}
+# Skills unlocked by the Player Tracker (rating or skill bars), announced when first reached.
+SKILL_UNLOCKS = {
+    "both": "\"Chest X and Chest Y are both mimics\"",
+    "neither": "\"Neither Chest X nor Chest Y is a mimic\"",
+    "at_least_one": "\"At least one of Chest X and Chest Y is a mimic\"",
+    "not_both": "\"Chest X and Chest Y are not both mimics\"",
+    "x_not_y": "\"Chest X is a mimic, but Chest Y is not\"",
+    "hidden_count": "Sometimes the mimic count is hidden",
+    "betrayer": "Betrayers: Mimics that tell the truth (unmarked; the room gives a count)",
+    "confused": "Confused chests: Normal chests that lie (unmarked; the room gives a count)",
+    "fuzzy_counts": "Counts that may be off by 1 in rooms with special chests",
+    "truth_teller": "\"Chest X is a truth-teller\" (a Normal chest or a Betrayer)",
+    "liar": "\"Chest X is a liar\" (a Mimic or a Confused chest)",
 }
 
 DIRECTIONS = {(0, 1): "right", (0, -1): "left", (1, 0): "below", (-1, 0): "above"}
@@ -190,10 +225,15 @@ def grid_of(room: dict) -> tuple[int, int]:
     return room["grid"]["rows"], room["grid"]["cols"]
 
 
-def statement_truth(stmt: dict, is_mimic: dict, pos: dict, grid=None) -> bool:
+def statement_truth(stmt: dict, is_mimic: dict, pos: dict, grid=None, special=None) -> bool:
     """Is this statement true, given is_mimic {chest_id: bool}?
-    grid = (rows, cols); needed by the diagonal pattern (inferred from pos if omitted)."""
+    grid = (rows, cols); needed by the diagonal pattern (inferred from pos if omitted).
+    special {chest_id: bool}: which chests are Betrayer/Confused (for truth_teller / liar;
+    a truth-teller is a Normal or a Betrayer, a liar a Mimic or a Confused chest)."""
     t, tg = stmt["type"], stmt["targets"]
+    if t in ("truth_teller", "liar"):
+        honest = (not is_mimic[tg[0]]) != bool((special or {}).get(tg[0]))
+        return honest if t == "truth_teller" else not honest
     if t == "is_mimic":
         return is_mimic[tg[0]]
     if t == "not_mimic":
@@ -206,6 +246,16 @@ def statement_truth(stmt: dict, is_mimic: dict, pos: dict, grid=None) -> bool:
         return is_mimic[tg[0]] == is_mimic[tg[1]]
     if t == "next_to":
         return any(is_mimic[n] for n in neighbours(tg[0], pos))
+    if t == "both":
+        return is_mimic[tg[0]] and is_mimic[tg[1]]
+    if t == "neither":
+        return not is_mimic[tg[0]] and not is_mimic[tg[1]]
+    if t == "at_least_one":
+        return is_mimic[tg[0]] or is_mimic[tg[1]]
+    if t == "not_both":
+        return not (is_mimic[tg[0]] and is_mimic[tg[1]])
+    if t == "x_not_y":
+        return is_mimic[tg[0]] and not is_mimic[tg[1]]
     if t == "pattern":
         cells = {pos[c] for c, m in is_mimic.items() if m}
         if grid is None:
@@ -257,6 +307,10 @@ def statement_text(stmt: dict) -> str:
 
     if t == "is_mimic":
         return cap(f"{name(0)} is a mimic.")
+    if t == "truth_teller":
+        return cap(f"{name(0)} is a truth-teller.")
+    if t == "liar":
+        return cap(f"{name(0)} is a liar.")
     if t == "not_mimic":
         return "I am not a mimic." if tg[0] == me else cap(f"{name(0)} is not a mimic.")
     if t == "next_to":
@@ -276,6 +330,16 @@ def statement_text(stmt: dict) -> str:
         return f"If Chest {tg[0]} is a mimic, then Chest {tg[1]} is a mimic."
     if t == "same_kind":
         return f"Chest {tg[0]} and Chest {tg[1]} are the same kind."
+    if t == "both":
+        return f"Chest {tg[0]} and Chest {tg[1]} are both mimics."
+    if t == "neither":
+        return f"Neither Chest {tg[0]} nor Chest {tg[1]} is a mimic."
+    if t == "at_least_one":
+        return f"At least one of Chest {tg[0]} and Chest {tg[1]} is a mimic."
+    if t == "not_both":
+        return f"Chest {tg[0]} and Chest {tg[1]} are not both mimics."
+    if t == "x_not_y":
+        return f"Chest {tg[0]} is a mimic, but Chest {tg[1]} is not."
     if t == "pattern":
         return PATTERNS[tg[0]][1]
     raise ValueError(t)
@@ -285,7 +349,7 @@ def statement_text(stmt: dict) -> str:
 # Statement quality: duplicates and giveaways
 # --------------------------------------------------------------------------
 
-SYMMETRIC = {"either_one", "same_kind"}
+SYMMETRIC = {"either_one", "same_kind", "both", "neither", "at_least_one", "not_both"}
 
 
 def statement_key(stmt: dict) -> tuple:
@@ -300,17 +364,39 @@ def statement_key(stmt: dict) -> tuple:
 
 # For confused + betrayed roles
 
-def statement_fits(stmt, is_mimic, pos, grid=None):
+def statement_fits(stmt, is_mimic, pos, grid=None, role=None, special=None):
     """Does what the speaker says fit its kind? Normal tells the truth, a Mimic lies;
-    a betrayer is a Mimic that tells the truth; a confused chest is Normal but lies."""
+    a Betrayer is a Mimic that tells the truth; a Confused chest is Normal but lies.
+    role: the speaker's hidden role ("betrayer" / "confused"), or None."""
     mimic = is_mimic[stmt["speaker"]]
-    truth = statement_truth(stmt, is_mimic, pos, grid)
-    role = stmt.get("role")
+    truth = statement_truth(stmt, is_mimic, pos, grid, special)
     if role == "betrayer":
         return mimic and truth
     if role == "confused":
         return not mimic and not truth
     return truth == (not mimic)
+
+
+def speaker_role(stmt, is_mimic, pos, grid=None, special=None):
+    """Once every chest's kind is known, a speaker's role follows from its statement:
+    None (plain Normal or Mimic), "betrayer" (a Mimic telling the truth) or "confused"
+    (a Normal chest lying)."""
+    mimic = is_mimic[stmt["speaker"]]
+    truth = statement_truth(stmt, is_mimic, pos, grid, special)
+    if truth == (not mimic):
+        return None
+    return "betrayer" if mimic else "confused"
+
+
+def has_roles(room: dict) -> bool:
+    """A room with Betrayer/Confused counts (and slack on every count)."""
+    return bool(room.get("hints", {}).get("roles"))
+
+
+def count_range(room: dict, shown: int) -> tuple[int, int]:
+    """The true value a shown count allows: exact, or +-1 in a room with roles."""
+    slack = room.get("hints", {}).get("slack", 0)
+    return max(0, shown - slack), shown + slack
 
 def giveaway_reveals(stmt: dict, room: dict) -> list[str]:
     """The chests a statement settles on its own (with the mimic-count hint), whichever
@@ -324,7 +410,7 @@ def giveaway_reveals(stmt: dict, room: dict) -> list[str]:
       a Normal speaker means C is the mimic, and a Mimic speaker means both are, so C
       is a mimic whatever the speaker is).
     'I am not a mimic' (the trap) is never a giveaway: any chest can say it."""
-    if is_trap(stmt) or stmt.get("role"):
+    if is_trap(stmt) or has_roles(room):
         return []
     ids = [c["id"] for c in room["chests"]]
     pos = {c["id"]: (c["row"], c["col"]) for c in room["chests"]}
@@ -393,12 +479,20 @@ HIDDEN_COUNT_LINES = [
 
 
 def mimic_label(room: dict) -> str:
-    """The 'Mimics:' line shown above the grid."""
+    """The count line shown above the grid."""
     h = room.get("hints", {})
     if h.get("show_mimic_count"):
-        return f"Mimics: {h['mimic_count']}"
-    line = HIDDEN_COUNT_LINES[sum(map(ord, str(room.get("id", "")))) % len(HIDDEN_COUNT_LINES)]
-    return f"Mimics: ???  ({line})"
+        text = f"Mimics: {h['mimic_count']}"
+    else:
+        text = "Mimics: ???"
+    if h.get("roles"):
+        text += f"   Betrayers: {h['roles']['betrayer']}   Confused: {h['roles']['confused']}"
+        if h.get("slack"):
+            text += "   (each may be off by 1)"
+    if not h.get("show_mimic_count"):
+        line = HIDDEN_COUNT_LINES[sum(map(ord, str(room.get("id", "")))) % len(HIDDEN_COUNT_LINES)]
+        text += f"\n({line})"
+    return text
 
 
 def rules_text(show_patterns: bool = True, show_roles: bool = False) -> list[str]:
@@ -417,7 +511,7 @@ def render(room: dict, show_rules: bool = True, title: str | None = None) -> str
     show_rules: include the rules first. title: header line (default 'ROOM <id>')."""
     rows, cols = room["grid"]["rows"], room["grid"]["cols"]
     at = {(c["row"], c["col"]): c["id"] for c in room["chests"]}
-    show_roles = any(s.get("role") for s in room["statements"])
+    show_roles = has_roles(room)
     lines = rules_text(show_roles=show_roles) + [""] if show_rules else []
     lines += [title or f"ROOM {room['id']}", mimic_label(room), ""]
     for r in range(rows):
@@ -427,6 +521,5 @@ def render(room: dict, show_rules: bool = True, title: str | None = None) -> str
     said = {s["speaker"]: s for s in room["statements"]}
     for c in room["chests"]:
         s = said.get(c["id"])
-        tag = f"[{s['role'].title()}] " if s and s.get("role") else ""
-        lines.append(f"  {c['id']}: " + tag + (f"\"{statement_text(s)}\"" if s else "(says nothing)"))
+        lines.append(f"  {c['id']}: " + (f"\"{statement_text(s)}\"" if s else "(says nothing)"))
     return "\n".join(lines)

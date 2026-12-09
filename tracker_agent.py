@@ -16,7 +16,7 @@ Set MIMIC_OFFLINE=1 to use the scripted stand-in instead of the model (no API ke
 
 import os
 from dotenv import load_dotenv
-from difficulty import UNLOCK_AT
+from difficulty import BAR_UNLOCKS, EXTRA_UNLOCK_AT, UNLOCK_AT
 from player_tracker import Plan, PlayerTracker, SimPlayer, expected_seconds, room_score
 
 load_dotenv()
@@ -88,7 +88,9 @@ def get_recent_rooms(n=6):
 def get_level_guide():
     tracker = TRACKER_SESSION["tracker"]
     return {"rating": round(tracker.rating, 2),
-            "unlocks_at_level": dict(UNLOCK_AT),
+            "unlocks_at_level": {**UNLOCK_AT, **EXTRA_UNLOCK_AT},
+            "unlocks_from_skill_bars": {t: f"any of {list(n)} at {bar}+"
+                                        for t, (n, bar) in BAR_UNLOCKS.items()},
             "unlocked_now": tracker._unlocked(tracker.rating),
             "rules": RULES_FOR_PLANS}
 
@@ -102,14 +104,17 @@ def propose_plan(move, focus_types, difficulty_shift, message, reasons):
     base = tracker.decide(tracker.last)
     TRACKER_SESSION["plan"] = Plan(base.move, base.level, list(focus_types or []),
                                    difficulty_shift, message.strip(), reasons=[reasons],
-                                   source="agent", rating=base.rating, focus_weight=base.focus_weight)
+                                   source="agent", rating=base.rating,
+                                   focus_weight=base.focus_weight, unlocked=base.unlocked)
     return {"accepted": True, "next_level": base.level}
 
 
 from langchain.tools import tool
 
 StatementType = Literal["is_mimic", "not_mimic", "either_one", "same_kind", "if_then",
-                        "next_to", "pattern"]
+                        "next_to", "pattern", "both", "neither", "at_least_one", "not_both",
+                        "x_not_y", "truth_teller", "liar", "hidden_count", "betrayer",
+                        "confused", "fuzzy_counts"]
 
 @tool("get_player_summary")
 def get_player_summary_tool() -> dict:
@@ -165,8 +170,10 @@ How to work:
   get_level_guide for what each level unlocks and the rules a plan must follow.
 - Weigh: right/wrong, hints (both hints = not ready to move up), speed (much slower than
   expected = still working it out), and patterns over several rooms, not just the last one.
-- focus_types: at most two, unlocked at the next rating. The summary's skill_bars (0-100
-  per statement type) show what the player has practised; the baseline plan already picks
+- focus_types: at most two, unlocked at the next rating. Besides statement types they can
+  be "hidden_count" (rooms that hide the mimic count), "betrayer" or "confused" (rooms with
+  hidden special chests). The summary's skill_bars (0-100 per skill) show what the player
+  has practised; the baseline plan already picks
   the two lowest unlocked bars, so keep them unless the recent rooms give you a clear
   reason to swap one. [] if every bar is high.
 - difficulty_shift: -1 after a rough patch, +1 when they're cruising, else 0.

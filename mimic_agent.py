@@ -29,7 +29,7 @@ import random
 from typing import Literal
 
 # Shared Mimic Logic code (must be next to this notebook)
-from puzzle import (ARITY, DIRECTIONS, INSTRUCTIONS, PATTERN_RULES, PATTERNS, RULES, SELF_TYPES,
+from puzzle import (NEW_TYPES, ARITY, DIRECTIONS, INSTRUCTIONS, PATTERN_RULES, PATTERNS, RULES, SELF_TYPES,
                     count_silent, is_trap,
                     RULES_VERSION, STATEMENT_TYPES, design_problems, grid_of,
                     is_giveaway, make_room_id, pick_layout, render,
@@ -37,7 +37,7 @@ from puzzle import (ARITY, DIRECTIONS, INSTRUCTIONS, PATTERN_RULES, PATTERNS, RU
 from solver import check_answer, solve_all, solve_with_trace
 from generator_agent import GeneratorAgent
 from logic_settings import LogicSettings
-from difficulty import COMPOUND, SHIFT_STEP, STRETCH, recipe, settings_fields
+from difficulty import COMPOUND, SHIFT_STEP, STRETCH, recipe, settings_fields, unlocked_skills
 from endless_generator import generate_for_rating, measure
 
 
@@ -45,6 +45,8 @@ OPENROUTER_BASE_URL = "https://openrouter.ai/api/v1"
 MODEL = "openai/gpt-4.1-mini"
 TEMPERATURE = 0.7
 
+
+AGENT_TYPES = [t for t in STATEMENT_TYPES if t not in ("truth_teller", "liar")]   # no roles here
 
 LEVELS = {
     1: {"grids": ["2x2"], "chests": (3, 3), "types": ["is_mimic", "not_mimic"],
@@ -56,10 +58,10 @@ LEVELS = {
         "types": ["is_mimic", "not_mimic", "either_one", "same_kind", "if_then", "next_to"],
         "show_count": True, "silent": (0, 1), "target_difficulty": (2, 4),
         "quiet_chance": 0.2, "trap_chance": 0.3},
-    4: {"grids": ["3x3", "2x3"], "chests": (5, 6), "types": list(STATEMENT_TYPES),
+    4: {"grids": ["3x3", "2x3"], "chests": (5, 6), "types": [t for t in AGENT_TYPES if t not in NEW_TYPES],
         "show_count": True, "silent": (0, 1), "target_difficulty": (3, 5),
         "quiet_chance": 0.2, "trap_chance": 0.3},
-    5: {"grids": ["3x3"], "chests": (5, 7), "types": list(STATEMENT_TYPES),
+    5: {"grids": ["3x3"], "chests": (5, 7), "types": [t for t in AGENT_TYPES if t not in NEW_TYPES],
         "show_count": False, "silent": (1, 1), "target_difficulty": (4, 5),
         "trap_chance": 0.3},
 }
@@ -165,19 +167,26 @@ def measure_draft(room, trace):
 
 
 def make_brief_for_rating(rating: float, rng: random.Random, logic: LogicSettings | None = None,
-                          shift: int = 0) -> dict:
+                          shift: int = 0, unlocked=None) -> dict:
     # A brief from a random mix of difficulty dials (see difficulty.py): up to 9 chests.
+    # unlocked: the player's unlocked skills (Player Tracker); None = by rating alone.
+    # (Special Betrayer/Confused chests come from the algorithmic generator only.)
     logic = logic or LogicSettings()
+    unlocked = list(unlocked) if unlocked is not None else unlocked_skills(rating)
     target = max(1.0, rating + STRETCH + SHIFT_STEP * shift)
     budget = target
     for _ in range(6):                      # make it easier if the switches rule it out
         levels = recipe(budget, rating, rng)
         f = settings_fields(levels, rating, rng)
         n = f["num_chests"]
-        types = logic.types_for_level(f["allowed_types"])
+        types = logic.types_for_level([t for t in unlocked if t in STATEMENT_TYPES
+                                       and t not in ("truth_teller", "liar")]
+                                      or f["allowed_types"])
+        types = [t for t in types if t not in ("truth_teller", "liar")]
         ids = [chr(ord("A") + i) for i in range(n)]
         mimics = sorted(rng.sample(ids, rng.randint(1, max(1, n // 2))))
-        show_count = f["show_mimic_count"] or not logic.on["hidden_count"]
+        show_count = (f["show_mimic_count"] or not logic.on["hidden_count"]
+                      or "hidden_count" not in unlocked)
         silent = f["silent"]
         quiet = show_count and logic.on["quiet"] and rng.random() < f["quiet_chance"]
         if quiet:
@@ -231,7 +240,8 @@ def start_session(level: int, seed: int | None = None, logic=None, plan=None,
     # rating: the player's rating; when given, the brief comes from the difficulty dials
     rng = random.Random(seed)
     if rating is not None:
-        brief = make_brief_for_rating(rating, rng, logic, (plan or {}).get("difficulty_shift", 0))
+        brief = make_brief_for_rating(rating, rng, logic, (plan or {}).get("difficulty_shift", 0),
+                                      (plan or {}).get("unlocked"))
     else:
         brief = make_brief_for(level, rng, logic)
     SESSION.clear()
@@ -353,7 +363,7 @@ def _fitting_statements(room, speaker, prefer_type=None, n=8):
                 candidates = [[o] for o in pool]
             else:
                 candidates = [[x, y] for x in pool for y in pool
-                              if x < y or t == "if_then" and x != y]
+                              if x < y or t in ("if_then", "x_not_y") and x != y]
         for tg in candidates:
             s = {"speaker": speaker, "type": t, "targets": tg}
             if statement_truth(s, intended, pos, grid) == intended[speaker]:
@@ -637,7 +647,8 @@ from pydantic import BaseModel, Field
 from langchain.tools import tool
 
 StatementType = Literal["is_mimic", "not_mimic", "either_one", "if_then", "same_kind",
-                        "next_to", "pattern"]
+                        "next_to", "pattern", "both", "neither", "at_least_one", "not_both",
+                        "x_not_y"]
 
 class Chest(BaseModel):
     id: str = Field(description="Chest id: A, B, C... in reading order")
@@ -715,13 +726,18 @@ Statement types (type, targets):
 - if_then [X, Y]: "If Chest X is a mimic, then Chest Y is a mimic."
 - same_kind [X, Y]: "Chest X and Chest Y are the same kind."
 - next_to [X]: "Chest X is next to a mimic." (directly left, right, above or below; not diagonal)
+- both [X, Y]: "Chest X and Chest Y are both mimics."
+- neither [X, Y]: "Neither Chest X nor Chest Y is a mimic."
+- at_least_one [X, Y]: "At least one of Chest X and Chest Y is a mimic."
+- not_both [X, Y]: "Chest X and Chest Y are not both mimics."
+- x_not_y [X, Y]: "Chest X is a mimic, but Chest Y is not." (order matters)
 - pattern [name], where name is one of:
 {pattern_help}
   What the patterns mean exactly:
 {pattern_rules}
 A chest may talk about itself in two ways: next_to ("I am next to a mimic") and if_then
 with itself as the "if" part ("If I am a mimic, then Chest B is a mimic"). Put its own id in
-targets and the player reads "I" or "me". Never put the speaker in either_one or same_kind
+targets and the player reads "I" or "me". Never put the speaker in any other two-chest type, e.g. either_one or same_kind
 ("Exactly one of Chest C and me..." always makes C a mimic; "Chest C and I are the same
 kind" always makes C Normal), never as the "then" part of if_then, and never say "I am a
 mimic" (no chest can say that).
@@ -893,7 +909,8 @@ def generate_room(agent, level=2, seed=None, show_trace=True, logic=None, plan=N
         source = "fallback"
         if rating is not None:
             room = generate_for_rating(rating, logic=logic, focus_types=brief.get("focus_types"),
-                                       shift=(plan or {}).get("difficulty_shift", 0))
+                                       shift=(plan or {}).get("difficulty_shift", 0),
+                                       unlocked=(plan or {}).get("unlocked"))
         else:
             room = GeneratorAgent(seed=seed).generate(
                 profile={"level": brief["level"],
