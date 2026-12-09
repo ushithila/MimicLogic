@@ -32,6 +32,7 @@ from dataclasses import asdict, dataclass, field
 
 from difficulty import (MIN_RATING, SHIFT_STEP, STRETCH, k_factor, next_rating, expected,
                         types_at)
+from puzzle import room_skills
 
 MIN_LEVEL = 1
 MAX_LEVEL = 10 ** 6          # no ceiling; kept so older imports keep working
@@ -44,7 +45,10 @@ TYPE_NAMES = {
 }
 
 WINDOW = 3                 # recent rooms looked at for the difficulty shift
-
+SKILL_GAIN = 25       # points a clean solve spreads over a room's statement types
+SKILL_LOSS = 25       # points a wrong answer takes away, spread the same way
+UNBLAMED = 0.3        # blame share for types a wrong answer didn't break
+PRACTISE_BELOW = 70   # a bar at or above this counts as learned
 
 def room_score(entry: dict) -> float | None:
     """0 to 1 for one answered room: a clean solve is 1, hints lower it, a wrong
@@ -85,6 +89,7 @@ class Plan:
     reasons: list = field(default_factory=list)       # why, for the trace and the log
     source: str = "symbolic"           # "symbolic" or "agent"
     rating: float | None = None        # the rating for the next room
+    focus_weight: float | None = None   # how strongly the generator favours focus_types
 
     def __post_init__(self):
         if self.rating is None:
@@ -109,6 +114,7 @@ class PlayerTracker:
         self.allowed_types = allowed_types     # callable: types switched on, or None
         self.plan = Plan("stay", int(level), rating=start)
         self._rated = None                     # the entry the rating already includes
+        self.skills = {t: 0.0 for t in TYPE_NAMES}
 
     @property
     def level(self) -> int:
@@ -132,6 +138,8 @@ class PlayerTracker:
                 if room_score(e) is not None and e.get("statement_types"):
                     self.history.append(e)
         self.history = self.history[-limit:]
+        for e in self.history:
+            self._update_skills(e)
 
     # ------------------------------------------------------------- stats
     def type_skill(self, entries=None) -> dict:
@@ -188,7 +196,38 @@ class PlayerTracker:
             "recent_rooms_this_game": [self._brief_entry(e) for e in self.run[-WINDOW:]],
             "skill_by_statement_type": self.type_skill(),
             "unlocked_types": self._unlocked(self.rating),
+            "skill_bars": {t: round(v) for t, v in self.skills.items()},
+            "right_in_a_row": self.streak(),
         }
+        
+    def _update_skills(self, entry: dict):
+        """Move each condition's bar by its share of the room: up on a solve (less with
+        hints), down on a wrong answer (more for types whose statements it broke)."""
+        s = room_score(entry)
+        counts = entry.get("skill_counts") or {t: 1 for t in entry.get("statement_types", [])}
+        total = sum(counts.values())
+        if s is None or not total:
+            return
+        missed = set(entry.get("misread_types") or [])
+        for t, n in counts.items():
+            if t not in self.skills:
+                continue
+            share = n / total
+            if entry.get("correct"):
+                delta = SKILL_GAIN * s * share
+            else:
+                blame = 1.0 if (t in missed or not missed) else UNBLAMED
+                delta = -SKILL_LOSS * blame * share
+            self.skills[t] = max(0.0, min(100.0, self.skills[t] + delta))
+
+    def streak(self) -> int:
+        """Right answers in a row, this game."""
+        n = 0
+        for e in reversed(self.run):
+            if not e.get("correct"):
+                break
+            n += 1
+        return n
 
     # ------------------------------------------------------------- decisions
     def add(self, entry: dict):
@@ -197,6 +236,7 @@ class PlayerTracker:
         if room_score(entry) is not None:
             self.history.append(entry)
             self.run.append(entry)
+            self._update_skills(entry)
 
     def record(self, entry: dict) -> Plan:
         """Add one room and decide the next plan with the built-in rules."""
@@ -221,6 +261,7 @@ class PlayerTracker:
         plan = Plan(move, int(new), focus, shift, reasons=reasons + why + why_shift,
                     rating=new)
         plan.message = self.message(plan)
+        plan.focus_weight = min(8.0, 2.0 + self.streak())
         return plan
 
     def possible_levels(self) -> list[int]:
@@ -279,25 +320,14 @@ class PlayerTracker:
         return types
 
     def _focus(self, rating: float):
-        """Up to two unlocked statement types the player does clearly worse on than
-        usual: wrong answers often break their statements (2+ times in 4+ rooms), so
-        the next rooms practise them."""
-        skills = self.type_skill()
-        unlocked = self._unlocked(rating)
-        if not skills:
-            return [], []
-        mean_rate = sum(d["misread_rate"] for d in skills.values()) / len(skills)
-        weak = sorted((-(d["misread_rate"] - mean_rate) + d["vs_level"], t)
-                      for t, d in skills.items()
-                      if t in unlocked and d["rooms"] >= 4 and d["misread"] >= 2
-                      and d["misread_rate"] >= mean_rate + 0.15 and d["vs_level"] < 0)
-        focus = [t for _, t in weak[:2]]
+        """The two unlocked types with the lowest skill bars (under PRACTISE_BELOW)."""
+        low = sorted((self.skills[t], t) for t in self._unlocked(rating)
+                     if t in self.skills and self.skills[t] < PRACTISE_BELOW)
+        focus = [t for _, t in low[:2]]
         if not focus:
             return [], []
         return focus, ["Practise: " + ", ".join(
-            f"{t} (wrong answers broke it {skills[t]['misread']} times in "
-            f"{skills[t]['rooms']} rooms; {skills[t]['vs_level']:+.2f} vs. usual)"
-            for t in focus) + "."]
+            f"{t} (skill {self.skills[t]:.0f}/100)" for t in focus) + "."]
 
     def _shift(self):
         """A short-term nudge on top of the rating: a step easier after a rough patch,
@@ -381,7 +411,7 @@ class SimPlayer:
         correct = self.rng.random() < p
         entry = {"level": level, "correct": correct, "skipped": False, "hints_used": hints,
                  "statement_types": types, "difficulty": d,
-                 "num_chests": len(room["chests"])}
+                 "num_chests": len(room["chests"]), "skill_counts": room_skills(room)}
         if not correct:     # which statements the wrong answer breaks: mostly weak types
             weights = [1 + 3 * self.weak.get(t, 0) for t in types]
             k = 1 + (self.rng.random() < 0.4)

@@ -102,7 +102,7 @@ def propose_plan(move, focus_types, difficulty_shift, message, reasons):
     base = tracker.decide(tracker.last)
     TRACKER_SESSION["plan"] = Plan(base.move, base.level, list(focus_types or []),
                                    difficulty_shift, message.strip(), reasons=[reasons],
-                                   source="agent", rating=base.rating)
+                                   source="agent", rating=base.rating, focus_weight=base.focus_weight)
     return {"accepted": True, "next_level": base.level}
 
 
@@ -165,8 +165,10 @@ How to work:
   get_level_guide for what each level unlocks and the rules a plan must follow.
 - Weigh: right/wrong, hints (both hints = not ready to move up), speed (much slower than
   expected = still working it out), and patterns over several rooms, not just the last one.
-- focus_types: statement types the player keeps misreading (misread counts and a negative
-  vs_level), at most two, and only ones unlocked at the next level. [] if nothing stands out.
+- focus_types: at most two, unlocked at the next rating. The summary's skill_bars (0-100
+  per statement type) show what the player has practised; the baseline plan already picks
+  the two lowest unlocked bars, so keep them unless the recent rooms give you a clear
+  reason to swap one. [] if every bar is high.
 - difficulty_shift: -1 after a rough patch, +1 when they're cruising, else 0.
 - The level move and rating are computed by the rating system; copy baseline_plan's move. 
   Your judgement goes into focus_types, difficulty_shift and the message
