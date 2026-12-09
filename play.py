@@ -23,6 +23,7 @@ Usage:
   python play.py --no-bank       # don't use the room bank (generate each room on demand)
   python play.py --no-solver-check   # skip the Solver Agent's check of each room
   python play.py --no-log        # don't write results to game_log.jsonl
+  python play.py --demo          # Experience screen can set the level and skill bars
 
 With the agent, rooms come from a bank of ready-made rooms (room_bank.py), refilled in
 the background while you play. Every room played is logged to game_log.jsonl.
@@ -39,15 +40,17 @@ import time
 import uuid
 
 from logic_settings import SWITCHES, LogicSettings
-from puzzle import LEVEL_UNLOCKS, count_silent, render, rules_text
-from player_tracker import PlayerTracker
+from puzzle import LEVEL_UNLOCKS, SKILL_UNLOCKS, count_silent, render, room_skills, rules_text
+from player_tracker import PlayerTracker, TYPE_NAMES
 from solver import check_answer, misread_types, solve_all, solve_with_trace, symbolic_hint
 from room_bank import RoomBank
 
+
 MAX_GENERATION_TRIES = 3
-MIN_LEVEL, MAX_LEVEL = 1, 5
+MIN_LEVEL, MAX_LEVEL = 1, 10 ** 6  # no ceiling
 STREAK_TO_MOVE = 1          # right (or wrong) answers in a row needed to change level
                             # (1 for testing and demos; 2 or 3 makes levels steadier)
+
 
 
 # --------------------------------------------------------------------------
@@ -59,16 +62,17 @@ def symbolic_hints(room, marks, number, previous=None):
 
 
 def plan_for(plan_ref: dict, level: int) -> dict:
-    """The Player Tracker's current plan, as generator settings for a room at `level`:
-    the focus types always, the difficulty shift only for the plan's own level (rooms
-    built ahead for other levels start at their usual difficulty)."""
+    """Generator settings from the Player Tracker's plan. `level` is int(rating); a room
+    built ahead for another level uses the middle of that level."""
     plan = plan_ref.get("plan")
-    if plan is None:
-        return {}
-    out = {"focus_types": plan.focus_types}
-    if level == plan.level and plan.difficulty_shift:
-        out["difficulty_shift"] = plan.difficulty_shift
-        out["target_difficulty"] = list(plan.target_difficulty())
+    out = {"rating": level + 0.5}
+    if plan is not None:
+        out["focus_types"] = plan.focus_types
+        if plan.level == level:
+            out["rating"] = plan.rating
+            out["difficulty_shift"] = plan.difficulty_shift
+            out["focus_weight"] = plan.focus_weight
+            out["unlocked"] = plan.unlocked
     return out
 
 
@@ -81,14 +85,14 @@ def make_generator(mode: str, show_trace: bool, logic: LogicSettings, solver_che
     hint agent and plans from the Tracker Agent; with --fast, all three are symbolic."""
     plan_ref = plan_ref if plan_ref is not None else {}
     if mode == "fast":
-        from generator_agent import GeneratorAgent
-        gen = GeneratorAgent()
+        import endless_generator
 
         def fast(level):
             p = plan_for(plan_ref, level)
-            return gen.generate(profile={"level": level, "focus_types": p.get("focus_types"),
-                                         "target_difficulty": p.get("target_difficulty")},
-                                logic=logic)
+            return endless_generator.generate_for_rating(
+                p["rating"], logic=logic, focus_types=p.get("focus_types"),
+                shift=p.get("difficulty_shift", 0), focus_weight=p.get("focus_weight"),
+                unlocked=p.get("unlocked"))
         return "algorithmic generator", fast, symbolic_hints, None
 
     if mode == "offline":
@@ -109,10 +113,12 @@ def make_generator(mode: str, show_trace: bool, logic: LogicSettings, solver_che
 
     def generate(level):
         p = plan_for(plan_ref, level)
-        room, _ = mimic_agent.generate_room(mimic_agent.agent, level=level,
-                                            show_trace=show_trace, logic=logic,
-                                            plan={k: p[k] for k in ("focus_types", "difficulty_shift")
-                                                  if k in p} or None)
+        room, _ = mimic_agent.generate_room(
+            mimic_agent.agent, level=level, show_trace=show_trace, logic=logic,
+            plan={k: p[k] for k in ("focus_types", "difficulty_shift", "unlocked")
+                  if k in p} or None,
+            rating=p["rating"])
+        
         if solver_check:
             if show_trace:
                 print("\n--- The Solver Agent checks the room ---")
@@ -238,7 +244,7 @@ class Coach:
                  plan_ref: dict | None = None, history: str | None = None):
         self.logic = logic
         self.simple = Progression(level)
-        self.tracker = PlayerTracker(level, allowed_types=logic.statement_types)
+        self.tracker = PlayerTracker(level, allowed_types=logic.skills_on)
         if history:
             self.tracker.load_history(history)        # long-term skills from earlier games
         self.planner = planner
@@ -359,7 +365,8 @@ def print_rules(level: int = MAX_LEVEL, logic: LogicSettings | None = None):
     unlocked (level 4) and while at least one pattern is switched on."""
     patterns_on = logic is None or bool(logic.patterns())
     print()
-    print("\n".join(rules_text(show_patterns=level >= 4 and patterns_on)))
+    print("\n".join(rules_text(show_patterns=level >= 4 and patterns_on,
+                                 show_roles=level >= 5 and (logic is None or logic.on.get("roles", True)))))
 
 
 HINTS_PER_ROOM = 2
@@ -452,6 +459,19 @@ def ask_mimics(turn: RoomTurn, level: int, logic: LogicSettings, hint_fn,
             return set(letters)
 
 
+def announce_skills(tracker, seen: set):
+    """Announce skills unlocked by rating or skill bars (new statement types, the hidden
+    mimic count, special chests) the first time they become available."""
+    new = [t for t in tracker._unlocked(tracker.rating) if t in SKILL_UNLOCKS and t not in seen]
+    if new:
+        print("\n  New skills unlocked:")
+        for t in new:
+            seen.add(t)
+            print(f"    + {SKILL_UNLOCKS[t]}")
+        if "betrayer" in new or "confused" in new:
+            print("  (Type r to see the rules for special chests.)")
+
+
 def announce_unlocks(level: int, seen: set, logic: LogicSettings):
     """Tell the player what's new the first time they reach a level (skipping
     anything switched off)."""
@@ -532,8 +552,128 @@ class GameState:
         return f"{self.correct}/{self.played} correct" if self.played else "no answers yet"
 
 
-def home_screen(name: str, logic: LogicSettings, state: GameState) -> str:
-    """Show the home screen and return 'play', 'new', 'settings', 'rules' or 'quit'."""
+# --------------------------------------------------------------------------
+# Experience screen (and demo controls)
+# --------------------------------------------------------------------------
+
+# Demo presets: (rating, skill bars). Missing bars are 0.
+PRESETS = {
+    "beginner": ("Just started", 1.5, {}),
+    "learning": ("Knows the basics, shaky on if-then", 3.5,
+                 {"is_mimic": 70, "not_mimic": 65, "either_one": 45, "same_kind": 40,
+                  "if_then": 15, "next_to": 25}),
+    "skilled": ("Solid on clues; new to special chests", 5.5,
+                {"is_mimic": 90, "not_mimic": 85, "either_one": 80, "same_kind": 75,
+                 "if_then": 70, "next_to": 65, "pattern": 50, "both": 45, "neither": 40,
+                 "at_least_one": 30, "not_both": 35, "hidden_count": 30}),
+    "expert": ("Everything unlocked, fuzzy counts included", 8.5,
+               {t: 80 for t in TYPE_NAMES}),
+}
+
+
+def _unlock_rule(skill: str) -> str:
+    """How a locked skill unlocks, in words."""
+    from difficulty import BAR_UNLOCKS, EXTRA_UNLOCK_AT, UNLOCK_AT
+    if skill in UNLOCK_AT:
+        return f"unlocks at level {UNLOCK_AT[skill]}"
+    if skill in EXTRA_UNLOCK_AT:
+        return f"unlocks at level {EXTRA_UNLOCK_AT[skill]}"
+    if skill in ("truth_teller", "liar"):
+        return "unlocks with special chests (level 5)"
+    if skill in BAR_UNLOCKS:
+        needs, bar = BAR_UNLOCKS[skill]
+        return f"unlocks when {' or '.join(TYPE_NAMES[n] for n in needs)} reaches {bar}"
+    return ""
+
+
+def show_experience(tracker, logic: LogicSettings):
+    """The player's level, every skill bar (unlocked ones first), what unlocks the rest,
+    and what the next rooms will practise."""
+    unlocked = tracker._unlocked(tracker.rating)
+    on = set(logic.skills_on())
+    print("\n" + "=" * 60)
+    print("  EXPERIENCE")
+    print("=" * 60)
+    print(f"Level {tracker.level}   (rating {tracker.rating:.2f}; the level is the whole number)")
+    streak = tracker.streak()
+    print(f"Right answers in a row: {streak}   (practice strength x{min(8, 2 + streak)})")
+    print("\nSkills (0-100; they rise when you solve rooms that use them)")
+    for i, (t, name) in enumerate(TYPE_NAMES.items(), 1):
+        if t in unlocked:
+            v = tracker.skills.get(t, 0)
+            print(f"  {i:>2}. {name:<30} [{'#' * int(v // 10):.<10}] {v:3.0f}")
+    locked = [(i, t, name) for i, (t, name) in enumerate(TYPE_NAMES.items(), 1)
+              if t not in unlocked]
+    if locked:
+        print("\nLocked")
+        for i, t, name in locked:
+            why = "switched off in Logic settings" if t not in on else _unlock_rule(t)
+            print(f"  {i:>2}. {name:<30} {why}")
+    focus = tracker.plan.focus_types if tracker.plan else []
+    if focus:
+        print("\nThe next rooms practise: " + ", ".join(TYPE_NAMES.get(t, t) for t in focus))
+
+
+def _replan(coach):
+    """After a manual change: recompute the plan (unlocks, practice) and use it next."""
+    coach.tracker._rated = coach.tracker.last          # don't re-rate the last room
+    plan = coach.tracker.decide(None)
+    coach.tracker.apply(plan)
+    coach.plan_ref["plan"] = plan
+    coach.simple.level = coach.tracker.level
+    coach.highest = max(coach.highest, coach.tracker.level)
+
+
+def experience_menu(coach, logic: LogicSettings, demo: bool, bank=None):
+    """The Experience screen. With --demo, the level and bars can be set by hand."""
+    tracker = coach.tracker
+    keys = list(TYPE_NAMES)
+    while True:
+        show_experience(tracker, logic)
+        if not demo:
+            ask("\nPress Enter to go back.")
+            return
+        print("\nDEMO CONTROLS")
+        print("  l 7.5      set the level (rating)       s 5    set the win streak")
+        print("  3 80       set skill 3 to 80        a 50   set every skill to 50")
+        print("  p NAME     load a preset:")
+        for k, v in PRESETS.items():
+            print(f"               {k:<9} {v[0]}")
+        print("  b          back")
+        raw = ask("\nDemo: ").lower().split()
+        if not raw or raw[0] in ("b", "q", "m"):
+            return
+        try:
+            cmd = raw[0]
+            if cmd == "l":
+                tracker.rating = max(1.0, float(raw[1]))
+            elif cmd == "s":
+                tracker.set_streak(int(raw[1]))
+            elif cmd == "a":
+                v = max(0.0, min(100.0, float(raw[1])))
+                tracker.skills = {t: v for t in tracker.skills}
+            elif cmd == "p":
+                _, rating, bars = PRESETS[raw[1]]
+                tracker.rating = rating
+                tracker.skills = {t: float(bars.get(t, 0)) for t in tracker.skills}
+            elif cmd.isdigit():
+                t = keys[int(cmd) - 1]
+                tracker.skills[t] = max(0.0, min(100.0, float(raw[1])))
+            else:
+                print("  Not a demo command.")
+                continue
+        except (IndexError, ValueError, KeyError):
+            print("  Couldn't read that. Examples: l 6   s 5   3 80   a 50   p expert")
+            continue
+        _replan(coach)
+        if bank is not None:
+            bank.want([coach.level])
+        print("  Updated. The next room uses this level and these skills.")
+
+
+def home_screen(name: str, logic: LogicSettings, state: GameState, demo: bool = False) -> str:
+    """Show the home screen and return 'play', 'new', 'settings', 'rules', 'experience'
+    or 'quit'."""
     print("\n" + "=" * 60)
     print("  MIMIC LOGIC")
     print("=" * 60)
@@ -546,18 +686,20 @@ def home_screen(name: str, logic: LogicSettings, state: GameState) -> str:
         print("  2. New game")
     print(f"  3. Logic settings ({logic_summary(logic)})")
     print("  4. Rules")
-    print("  5. Quit")
+    print("  5. Experience" + (" (demo: set it by hand)" if demo else ""))
+    print("  6. Quit")
     while True:
-        raw = ask("\nChoose 1-5: ").lower()
+        raw = ask("\nChoose 1-6: ").lower()
         choice = {"1": "play", "p": "play", "c": "play", "": "play", "2": "new", "n": "new",
                   "3": "settings", "s": "settings", "4": "rules", "r": "rules",
-                  "5": "quit", "q": "quit"}.get(raw)
+                  "5": "experience", "e": "experience", "x": "experience",
+                  "6": "quit", "q": "quit"}.get(raw)
         if choice == "new" and state.started and not yes(
                 "  Start over? Your level and score will be reset. [y/N]: ", default=False):
             continue
         if choice:
             return choice
-        print("  Type a number from 1 to 5.")
+        print("  Type a number from 1 to 6.")
 
 
 # --------------------------------------------------------------------------
@@ -583,6 +725,8 @@ def run(state: GameState, bank, generate, slow: bool, log: GameLog, logic: Logic
     else:
         print(f"\nWelcome back. Level {coach.level}, {state.score()}.")
     announce_unlocks(coach.level, state.unlocked, logic)
+    if coach.on:
+        announce_skills(coach.tracker, state.unlocked)
     if not state.started:
         print("\n" + CONTROLS)
 
@@ -626,6 +770,7 @@ def run(state: GameState, bank, generate, slow: bool, log: GameLog, logic: Logic
                          source=meta.get("source", "algorithmic"),
                          difficulty=meta.get("difficulty"),
                          statement_types=sorted({s["type"] for s in room["statements"]}),
+                         skill_counts=room_skills(room),
                          num_chests=len(room["chests"]),
                          grid=f"{room['grid']['rows']}x{room['grid']['cols']}",
                          silent=count_silent(room),
@@ -634,10 +779,13 @@ def run(state: GameState, bank, generate, slow: bool, log: GameLog, logic: Logic
                          logic_off=logic.changed(),
                          hints_used=len(turn.hints), marks=dict(turn.marks),
                          solver_agent=meta.get("solver_agent", {}).get("verdict"),
-                         solution=mimics, seconds=seconds)
+                         solution=mimics, seconds=seconds,)
 
             if guess is None:
                 print(f"  Skipped. The mimics were: {', '.join(mimics)}.")
+                if room.get("roles"):
+                    print("  Special chests: " + ", ".join(
+                        f"{c} ({r.title()})" for c, r in sorted(room["roles"].items())) + ".")
                 log.write(**entry, answer=None, correct=None, skipped=True, level_after=level)
             else:
                 answer = {c: ("mimic" if c in guess else "normal") for c in room["solution"]}
@@ -647,15 +795,20 @@ def run(state: GameState, bank, generate, slow: bool, log: GameLog, logic: Logic
                 # the Player Tracker starts planning now, while the player reads the result
                 coach.begin(entry, both_hints=len(turn.hints) >= HINTS_PER_ROOM)
                 state.played += 1
+                specials = room.get("roles") or {}
+                reveal = "".join(
+                    f" {word}: {', '.join(sorted(c for c, r in specials.items() if r == role))}."
+                    for role, word in (("betrayer", "Betrayers"), ("confused", "Confused"))
+                    if role in specials.values())
                 if ok:
                     state.correct += 1
                     state.streak += 1
                     state.best_streak = max(state.best_streak, state.streak)
-                    print(f"\n  Correct! The mimics were {', '.join(mimics)}.")
+                    print(f"\n  Correct! The mimics were {', '.join(mimics)}." + reveal)
                 else:
                     state.streak = 0
                     print("\n  Not quite. " + textwrap.fill(message, 76, subsequent_indent="  "))
-                    print(f"  The mimics were: {', '.join(mimics)}.")
+                    print(f"  The mimics were: {', '.join(mimics)}." + reveal)
                     if yes("  See the solver's reasoning? [Y/n]: "):
                         explained = meta.get("solver_agent", {}).get("explanation")
                         if explained:
@@ -668,6 +821,7 @@ def run(state: GameState, bank, generate, slow: bool, log: GameLog, logic: Logic
                 log.write(**entry, level_after=coach.level,
                           tracker=None if plan is None else {
                               "source": plan.source, "move": plan.move,
+                              "rating": round(plan.rating, 2),
                               "focus_types": plan.focus_types,
                               "difficulty_shift": plan.difficulty_shift,
                               "reasons": plan.reasons})
@@ -676,12 +830,17 @@ def run(state: GameState, bank, generate, slow: bool, log: GameLog, logic: Logic
                     print(f"\n  *** {change} ***" if moved else "\n  " + textwrap.fill(
                         change, 76, subsequent_indent="  "))
                     announce_unlocks(coach.level, state.unlocked, logic)
+                if coach.on:
+                    announce_skills(coach.tracker, state.unlocked)
 
             print(f"\nScore: {state.score()}"
                   + (f"  |  streak {state.streak}" if state.streak > 1 else "")
                   + f"  |  Level {coach.level}"
                   + ("" if coach.on else f" ({coach.progress()})"))
-
+            
+            if coach.on:
+                print("\nSkills:\n" + skill_bars(coach.tracker))
+                
             raw = ask("\nPlay another? [Y/n]: ").lower()
             if raw.startswith("n") or raw in ("q", "m"):
                 break
@@ -701,7 +860,8 @@ def final_summary(state: GameState):
 
 
 def play(mode: str, level: int = 1, show_trace: bool = False, use_bank: bool = True,
-         log_path: str | None = "game_log.jsonl", solver_check: bool = True):
+         log_path: str | None = "game_log.jsonl", solver_check: bool = True,
+         demo: bool = False):
     logic = LogicSettings.load()
     plan_ref = {"plan": None}                   # the Player Tracker's current plan
     name, generate, hint_fn, planner = make_generator(mode, show_trace, logic, solver_check,
@@ -721,7 +881,7 @@ def play(mode: str, level: int = 1, show_trace: bool = False, use_bank: bool = T
 
     try:
         while True:
-            choice = home_screen(name, logic, state)
+            choice = home_screen(name, logic, state, demo)
             if choice in ("play", "new"):
                 if choice == "new" and state.started:
                     final_summary(state)
@@ -732,6 +892,8 @@ def play(mode: str, level: int = 1, show_trace: bool = False, use_bank: bool = T
                 settings_menu(logic)
                 if bank is not None:
                     bank.want([state.coach.level])  # rooms must fit the new switches
+            elif choice == "experience":
+                experience_menu(state.coach, logic, demo, bank)
             elif choice == "rules":
                 print_rules(state.coach.highest if state.started else MAX_LEVEL, logic)
                 ask("\nPress Enter to go back.")
@@ -745,6 +907,14 @@ def play(mode: str, level: int = 1, show_trace: bool = False, use_bank: bool = T
     if log.path and rooms_total + state.rooms:
         print(f"Results saved to {log.path}.")
     print("Thanks for playing Mimic Logic!")
+    
+# Adding the bars 
+
+def skill_bars(tracker) -> str:
+    unlocked = tracker._unlocked(tracker.rating)
+    return "\n".join(
+        f"  {TYPE_NAMES[t]:<30} [{'#' * int(v // 10):.<10}] {v:3.0f}"
+        for t, v in tracker.skills.items() if t in unlocked)
 
 
 def main():
@@ -754,8 +924,8 @@ def main():
                        help="use the algorithmic generator (instant, no API key)")
     group.add_argument("--offline", action="store_true",
                        help="use the agent harness with the scripted stand-in (no API key)")
-    p.add_argument("--level", type=int, default=1, choices=range(MIN_LEVEL, MAX_LEVEL + 1),
-                   help="starting level (default 1; for testing and demos)")
+    p.add_argument("--level", type=int, default=1, 
+               help="starting level (for testing)")
     p.add_argument("--trace", action="store_true",
                    help="show the agent's ReAct trace (turns off the room bank)")
     p.add_argument("--no-bank", action="store_true",
@@ -764,10 +934,13 @@ def main():
                    help="don't have the Solver Agent solve each room before it's shown")
     p.add_argument("--log", default="game_log.jsonl", help="results log file")
     p.add_argument("--no-log", action="store_true", help="don't write a results log")
+    p.add_argument("--demo", action="store_true",
+                   help="let the Experience screen set the level and skill bars by hand")
     a = p.parse_args()
     mode = "fast" if a.fast else "offline" if a.offline else "agent"
     play(mode, a.level, a.trace, use_bank=not a.no_bank,
-         log_path=None if a.no_log else a.log, solver_check=not a.no_solver_check)
+         log_path=None if a.no_log else a.log, solver_check=not a.no_solver_check,
+         demo=a.demo)
 
 
 if __name__ == "__main__":

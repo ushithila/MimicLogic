@@ -29,10 +29,11 @@ import random
 from typing import Literal
 
 # Shared Mimic Logic code (must be next to this notebook)
-from puzzle import (PATTERN_RULES, RULES, count_silent, grid_of, neighbours, render,
-                    statement_text, statement_truth, statement_vars)
+from puzzle import (PATTERN_RULES, ROLE_RULES, RULES, count_range, count_silent, grid_of,
+                    has_roles, neighbours, render, speaker_role, statement_text,
+                    statement_truth, statement_vars, statement_fits)
 from solver import (_constraints, analyze_marks, check_answer, names_a_kind, one_step,
-                    solve_all, symbolic_hint)
+                    roles_of, solve_all, special, symbolic_hint)
 from generator_agent import GeneratorAgent
 
 
@@ -69,7 +70,7 @@ def _read_assumptions(room, assumptions):
     return known, errors
 
 def _clue(s):
-    return "the mimic count" if s is None else f"{s['speaker']}'s statement \"{statement_text(s)}\""
+    return "the counts" if s is None else f"{s['speaker']}'s statement \"{statement_text(s)}\""
 
 
 def get_room(session=None):
@@ -79,8 +80,8 @@ def get_room(session=None):
     speakers = {s["speaker"] for s in room["statements"]}
     h = room["hints"]
     rules = list(RULES)
-    if any(s["type"] == "pattern" for s in room["statements"]):
-        rules += PATTERN_RULES
+    if has_roles(room):
+        rules += ROLE_RULES
     return {
         "grid": f"{rows} rows x {cols} columns (row 0 is the top, column 0 the left)",
         "chests": [{"id": c["id"], "row": c["row"], "col": c["col"],
@@ -88,9 +89,18 @@ def get_room(session=None):
         "statements": [{"speaker": s["speaker"], "says": statement_text(s)}
                        for s in room["statements"]],
         "silent_chests": [c for c in _ids(room) if c not in speakers],
-        "mimic_count": h["mimic_count"] if h["show_mimic_count"] else "hidden (at least 1)",
+        "mimic_count": _count_text(room, h["mimic_count"]) if h["show_mimic_count"]
+                       else "hidden (at least 1)",
+        **({"betrayer_count": _count_text(room, h["roles"]["betrayer"]),
+            "confused_count": _count_text(room, h["roles"]["confused"])}
+           if has_roles(room) else {}),
         "rules": rules,
     }
+
+
+def _count_text(room, shown):
+    lo, hi = count_range(room, shown)
+    return shown if lo == hi else f"{shown} (may be off by 1: {lo} to {hi})"
 
 
 def check_statement(speaker, assumptions=None, session=None):
@@ -110,10 +120,14 @@ def check_statement(speaker, assumptions=None, session=None):
     for bits in range(2 ** len(unknown)):
         m = {c: known.get(c, False) for c in ids} | {
             v: bool(bits >> i & 1) for i, v in enumerate(unknown)}
+
         t = statement_truth(stmt, m, pos, grid)
         truths.add(t)
-        if t == (not m[speaker]):
+        if statement_fits(stmt, m, pos, grid):
             kinds.add("mimic" if m[speaker] else "normal")
+        elif has_roles(room):           # a special chest says the opposite of its kind
+            kinds.add("betrayer" if m[speaker] else "confused")
+
     out = {"speaker": speaker, "says": statement_text(stmt),
            "statement_is": ("true" if truths == {True} else "false" if truths == {False}
                             else "not settled yet"),
@@ -131,15 +145,28 @@ def assume(assumptions=None, session=None):
     if errors:
         return {"error": errors}
     r = one_step(room, known)
+    def fact(c, v):
+        if c.endswith("*"):
+            return {"chest": c[:-1], "is": "special (Betrayer or Confused)" if v
+                    else "not special (a plain Normal or Mimic)"}
+        return {"chest": c, "is": "mimic" if v else "normal"}
     out = {"assumed": {c: ("mimic" if v else "normal") for c, v in known.items()},
-           "new_facts": [{"chest": c, "is": "mimic" if v else "normal", "because": _clue(s)}
-                         for c, (v, s) in r["new"].items()],
+           "new_facts": [{**fact(c, v), "because": _clue(s)} for c, (v, s) in r["new"].items()
+                         if not c.endswith("*")],
+           **({"role_facts": [{**fact(c, v), "because": _clue(s)}
+                              for c, (v, s) in r["new"].items() if c.endswith("*")],
+               "role_note": "role_facts are for your reasoning only: assumptions take "
+                            "'mimic' or 'normal'."}
+              if any(c.endswith("*") for c in r["new"]) else {}),
            "contradiction": None}
     if r["contradiction"]:
         out["new_facts"] = []
+        out.pop("role_facts", None)
+        out.pop("role_note", None)
         out["contradiction"] = (r["contradiction"][1] + ": at least one assumption is wrong.")
-    still = [c for c in _ids(room) if c not in known and c not in {f["chest"] for f in out["new_facts"]}]
-    out["still_unknown"] = still
+    settled = {c for c, (v, s) in r["new"].items() if not c.endswith("*")} if not r["contradiction"] else set()
+    still = [c for c in _ids(room) if c not in known and c not in settled]
+    out["still_unknown"] = [c for c in still if not c.endswith("*")]
     if not out["new_facts"] and not out["contradiction"] and still:
         out["note"] = ("Nothing new follows. To go on, suppose one chest's kind, add it to the "
                        "assumptions, and see whether that leads to a contradiction.")
@@ -156,10 +183,15 @@ def count_remaining(assumptions=None, session=None):
     out = {"mimics_so_far": found, "normal_so_far": len(known) - found,
            "unknown": [c for c in _ids(room) if c not in known]}
     if h["show_mimic_count"]:
-        out["mimic_count"] = h["mimic_count"]
-        out["mimics_still_needed"] = h["mimic_count"] - found
+        lo, hi = count_range(room, h["mimic_count"])
+        out["mimic_count"] = _count_text(room, h["mimic_count"])
+        out["mimics_still_needed"] = (lo - found if lo == hi
+                                      else f"{max(0, lo - found)} to {hi - found}")
     else:
         out["mimic_count"] = "hidden (at least 1)"
+    if has_roles(room):
+        out["betrayer_count"] = _count_text(room, h["roles"]["betrayer"])
+        out["confused_count"] = _count_text(room, h["roles"]["confused"])
     return out
 
 def verify(mimics, session=None):
@@ -170,6 +202,10 @@ def verify(mimics, session=None):
         return {"error": f"No chest(s) {unknown}."}
     ids, cons = _constraints(room)
     m = {c: c in mimics for c in ids}
+    if has_roles(room):     # each speaker's role follows from the answer
+        roles = roles_of(room, {c: ("mimic" if v else "normal") for c, v in m.items()})
+        for s in room["statements"]:
+            m[special(s["speaker"])] = s["speaker"] in roles
     broken = [_clue(s) for vs, check, s in cons if not check({v: m[v] for v in vs})]
     return {"answer": sorted(mimics), "fits_every_clue": not broken, "broken": broken}
 
@@ -210,8 +246,8 @@ def give_hint(hint):
                         "and the player's own marks instead; suppositions ('Suppose C is "
                         "Normal...') are fine.")
     import re
-    if re.search(r"\b(wrong|incorrect|mistake|mistaken)\b[^.]*\bmark(ed)? (on )?[A-G]\b|"
-                 r"\bmark(ed)? (on )?[A-G]\b[^.]*\b(wrong|incorrect|mistake)", hint, re.I):
+    if re.search(r"\b(wrong|incorrect|mistake|mistaken)\b[^.]*\bmark(ed)? (on )?[A-I]\b|"
+                 r"\bmark(ed)? (on )?[A-I]\b[^.]*\b(wrong|incorrect|mistake)", hint, re.I):
         problems.append("The hint says which mark is wrong. Say that one of the marks involved "
                         "needs another look instead.")
     if len(hint) > 320:
@@ -319,13 +355,17 @@ else:
 SOLVER_PROMPT = '''You are an expert player of Mimic Logic, solving a room step by step.
 Every chest is Normal (always tells the truth) or a Mimic (always lies). Chests that say
 nothing could be either kind. Your job: find which chests are mimics, using only the clues.
-You can't see the answer, and you must not guess.
+You can't see the answer, and you must not guess. Some rooms also have hidden special chests:
+a Betrayer is a Mimic that tells the truth, a Confused chest is Normal but lies. Nothing marks
+them: get_room gives a Betrayer count and a Confused count, and in those rooms every count may
+be off by 1. Silent chests are never special, and the mimic count includes Betrayers. assume
+reports when a chest must (or can't) be special.
 
 How to work:
 - Before each tool call, write one short sentence saying what you are doing and why.
 - Call get_room first.
-- Call assume with what you know (start with {}). It returns ONE round of new facts. Add
-  them to your assumptions and call assume again, until nothing new follows.
+- Call assume with what you know ({} at the start). It returns ONE round of new facts. Add them to your assumptions and call assume
+  again, until nothing new follows.
 - When nothing new follows and chests are still unknown, SUPPOSE one chest's kind (pick a
   chest that many statements mention), add it to the assumptions, and keep calling assume.
   If you reach a contradiction, the supposition was wrong: that chest is the other kind,
@@ -341,7 +381,9 @@ How to work:
 
 HINT_PROMPT = '''You help a player who is stuck on a Mimic Logic room. Every chest is Normal
 (always tells the truth) or a Mimic (always lies); chests that say nothing could be either.
-The player has marked some chests with what they think, and asked for a hint.
+The player has marked some chests with what they think, and asked for a hint. Some rooms have
+hidden special chests (a Betrayer is a Mimic that tells the truth; a Confused chest is Normal
+but lies) and give counts that may be off by 1. Never say which chests are special.
 
 How to work:
 - Call get_room, then analyze_marks: it tells you what the player's marks show about their
@@ -392,7 +434,7 @@ def keep_hinting(state, runtime):
 solver_agent = create_agent(
     model=solve_model, tools=SOLVER_TOOLS, system_prompt=SOLVER_PROMPT,
     middleware=[one_tool_call_at_a_time, keep_solving,
-                ModelCallLimitMiddleware(run_limit=32), ToolCallLimitMiddleware(run_limit=28),
+                ModelCallLimitMiddleware(run_limit=52), ToolCallLimitMiddleware(run_limit=48),
                 ToolRetryMiddleware(max_retries=2, initial_delay=0.5)])
 
 hint_agent = create_agent(

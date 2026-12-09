@@ -1,23 +1,25 @@
 """
 Mimic Logic - a bank of ready-made rooms, refilled in the background.
 
-The ReAct agent takes 10-30 seconds per room. While the player solves a room,
-the bank builds the rooms they can reach next: one for the level they move to if
-they get it right (harder) and one for the level they move to if they get it wrong
-(easier). Rooms are saved to a file, so they survive restarts, and a saved room for
-any level is used before a new one is built.
+The ReAct agent takes 10-30 seconds per room. While the player solves a room, the bank
+builds the rooms they can reach next: one for the level they move to if they get it right
+(harder), one for the level they stay at or fall to if they get it wrong (easier). Rooms
+are saved to a file, so they survive restarts, and a saved room for any level is used
+before a new one is built.
 
-The agent keeps per-run state in a shared SESSION, so two rooms must never be
-generated at once. The bank uses a single worker thread that builds one room at
-a time; the level the player is waiting for always goes to the front of the line.
+Levels have no ceiling any more (the player's rating grows without limit), so the bank
+keeps rooms for whichever levels have been asked for.
 
-Rooms must also fit the player's logic switches (logic_settings.py): pass
-accept=logic.fits and the bank only hands out, and only counts, rooms that fit.
-Rooms that don't fit are kept (they fit again if the switch goes back on), up to
-MAX_KEPT per level.
+The agent keeps per-run state in a shared SESSION, so two rooms must never be generated
+at once. The bank uses a single worker thread that builds one room at a time; the level
+the player is waiting for always goes to the front of the line.
 
-Saved rooms are stamped with the rules version (puzzle.RULES_VERSION). When a rule
-changes what a statement means, rooms saved under the old rules are thrown away.
+Rooms must also fit the player's logic switches (logic_settings.py): pass accept=logic.fits
+and the bank only hands out, and only counts, rooms that fit. Rooms that don't fit are
+kept (they fit again if the switch goes back on), up to MAX_KEPT per level.
+
+Saved rooms are stamped with the rules version (puzzle.RULES_VERSION). When a rule changes
+what a statement means, rooms saved under the old rules are thrown away.
 
 Usage:
     bank = RoomBank(generate)          # generate: level -> room
@@ -31,13 +33,13 @@ from __future__ import annotations
 import json
 import os
 import threading
-from collections import deque
+from collections import defaultdict, deque
 
 from puzzle import RULES_VERSION
 from solver import solve_all
 
-LEVELS = (1, 2, 3, 4, 5)
 MAX_KEPT = 4            # rooms kept per level, counting ones that don't fit the switches
+MAX_SAVED_LEVELS = 12   # saved levels kept on disk (the ones nearest the most recent request)
 
 
 def is_valid(room: dict) -> bool:
@@ -60,10 +62,11 @@ class RoomBank:
         self.path = path
         self.per_level = per_level
         self.max_tries = max_tries
-        self.rooms = {lvl: [] for lvl in LEVELS}
+        self.rooms: dict[int, list] = defaultdict(list)
         self.errors: dict[int, str] = {}
         self.queue: deque[int] = deque()       # levels waiting to be refilled
         self.building: int | None = None       # level the worker is building now
+        self.last_level = 1                    # the level most recently asked for
         self.cond = threading.Condition()
         self.worker: threading.Thread | None = None
         self._load()
@@ -75,16 +78,20 @@ class RoomBank:
         try:
             with open(self.path) as f:
                 saved = json.load(f)
-            for lvl in LEVELS:
-                self.rooms[lvl] = [r for r in saved.get(str(lvl), []) if is_valid(r)]
+            for key, rooms in saved.items():
+                valid = [r for r in rooms if is_valid(r)]
+                if valid:
+                    self.rooms[int(key)] = valid
         except (OSError, ValueError):
             pass                                # unreadable file: start empty
 
     def _save(self):
         try:
+            # keep the levels nearest the player; very old levels are dropped
+            keep = sorted(self.rooms, key=lambda l: abs(l - self.last_level))[:MAX_SAVED_LEVELS]
             tmp = self.path + ".tmp"
             with open(tmp, "w") as f:
-                json.dump({str(l): rs for l, rs in self.rooms.items()}, f)
+                json.dump({str(l): self.rooms[l] for l in keep if self.rooms[l]}, f)
             os.replace(tmp, self.path)
         except OSError:
             pass                                # saving is a convenience, not required
@@ -97,7 +104,10 @@ class RoomBank:
         """Make sure each of these levels has a ready room, building any that are missing
         in the given order. Only levels the player can reach next are ever built."""
         with self.cond:
-            for lvl in reversed([l for l in dict.fromkeys(levels) if l in LEVELS]):
+            wanted = [l for l in dict.fromkeys(levels) if l >= 1]
+            if wanted:
+                self.last_level = wanted[0]
+            for lvl in reversed(wanted):
                 if len(self._fitting(lvl)) < self.per_level:
                     self._request(lvl, urgent=True)   # reversed + front = given order
         self._start_worker()
@@ -114,11 +124,12 @@ class RoomBank:
     def status(self) -> dict[int, int]:
         """Rooms ready per level (only rooms that fit the current switches)."""
         with self.cond:
-            return {lvl: len(self._fitting(lvl)) for lvl in LEVELS}
+            return {lvl: len(self._fitting(lvl)) for lvl in sorted(self.rooms)}
 
     def get(self, level: int) -> dict:
         """Take a room for this level, waiting if none is ready, and queue a replacement."""
         with self.cond:
+            self.last_level = level
             if not self._fitting(level):
                 self.errors.pop(level, None)
                 self._request(level, urgent=True)

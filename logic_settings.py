@@ -32,6 +32,13 @@ SWITCHES = [
     ("same_kind",  'Chest X and Chest Y are the same kind.',            "Statements"),
     ("if_then",    'If Chest X is a mimic, then Chest Y is a mimic.',   "Statements"),
     ("next_to",    'Chest X is next to a mimic.',                       "Statements"),
+    ("both",       'Chest X and Chest Y are both mimics.',              "Statements"),
+    ("neither",    'Neither Chest X nor Chest Y is a mimic.',           "Statements"),
+    ("at_least_one", 'At least one of Chest X and Chest Y is a mimic.', "Statements"),
+    ("not_both",   'Chest X and Chest Y are not both mimics.',          "Statements"),
+    ("x_not_y",    'Chest X is a mimic, but Chest Y is not.',           "Statements"),
+    ("truth_teller", 'Chest X is a truth-teller. (rooms with special chests)', "Statements"),
+    ("liar",       'Chest X is a liar. (rooms with special chests)',    "Statements"),
 ] + [
     (f"pattern:{name}", desc, "Patterns") for name, (_, desc) in PATTERNS.items()
 ] + [
@@ -40,7 +47,8 @@ SWITCHES = [
     ("layout",       "Varied chest placement (off: chests fill the grid in order)", "Extras"),
     ("trap",         'Trap: a silent chest says "I am not a mimic."',           "Extras"),
     ("quiet",        "Quiet rooms: only two chests speak",                      "Extras"),
-    ("hidden_count", "Hidden mimic count at level 5",                           "Extras"),
+    ("roles",        "Special chests: hidden Betrayers and Confused chests",        "Extras"),
+    ("hidden_count", "Hidden mimic count",                                          "Extras"),
     ("tracker",      "Player Tracker decides levels and practice (off: one answer moves a level)",
                      "Game"),
 ]
@@ -82,7 +90,7 @@ class LogicSettings:
         if not any(self.on[t] for t in BASIC_TYPES):
             self.on[key] = old
             # patterns alone can't make a room: every chest would repeat the same few lines
-            return "At least one of the six chest statements has to stay on."
+            return "At least one chest statement (not a pattern) has to stay on."
         return None
 
     def toggle(self, key: str) -> str | None:
@@ -104,6 +112,16 @@ class LogicSettings:
         if self.patterns():
             types.append("pattern")
         return types
+
+    def skills_on(self) -> list[str]:
+        """Every skill that can appear: statement types that are on, plus the hidden
+        mimic count and the special chests if their switches are on."""
+        out = self.statement_types()
+        if self.on["hidden_count"]:
+            out.append("hidden_count")
+        if self.on["roles"]:
+            out += ["betrayer", "confused", "fuzzy_counts"]
+        return out
 
     def types_for_level(self, level_types: list[str]) -> list[str]:
         """A level's statement types, minus the ones switched off. If that leaves
@@ -143,6 +161,8 @@ class LogicSettings:
                 out.append("chests aren't placed in order (varied placement is off)")
         if not room["hints"].get("show_mimic_count") and not self.on["hidden_count"]:
             out.append("the mimic count is hidden, which is off")
+        if room["hints"].get("roles") and not self.on["roles"]:
+            out.append("the room has special chests, which are off")
         return out
 
     def fits(self, room: dict) -> bool:

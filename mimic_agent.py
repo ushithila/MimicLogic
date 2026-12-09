@@ -8,6 +8,7 @@ agent in the notebook, make the same change here (or regenerate this file).
 Usage:
     from mimic_agent import agent, generate_room
     room, trace = generate_room(agent, level=3, show_trace=False)
+    room, trace = generate_room(agent, level=7, rating=7.4)     # endless difficulty
 
 Set MIMIC_OFFLINE=1 to use the scripted stand-in instead of the model (no API key).
 """
@@ -28,7 +29,7 @@ import random
 from typing import Literal
 
 # Shared Mimic Logic code (must be next to this notebook)
-from puzzle import (ARITY, DIRECTIONS, INSTRUCTIONS, PATTERN_RULES, PATTERNS, RULES, SELF_TYPES,
+from puzzle import (NEW_TYPES, ARITY, DIRECTIONS, INSTRUCTIONS, PATTERN_RULES, PATTERNS, RULES, SELF_TYPES,
                     count_silent, is_trap,
                     RULES_VERSION, STATEMENT_TYPES, design_problems, grid_of,
                     is_giveaway, make_room_id, pick_layout, render,
@@ -36,12 +37,16 @@ from puzzle import (ARITY, DIRECTIONS, INSTRUCTIONS, PATTERN_RULES, PATTERNS, RU
 from solver import check_answer, solve_all, solve_with_trace
 from generator_agent import GeneratorAgent
 from logic_settings import LogicSettings
+from difficulty import COMPOUND, SHIFT_STEP, STRETCH, recipe, settings_fields, unlocked_skills
+from endless_generator import generate_for_rating, measure
 
 
 OPENROUTER_BASE_URL = "https://openrouter.ai/api/v1"
 MODEL = "openai/gpt-4.1-mini"
 TEMPERATURE = 0.7
 
+
+AGENT_TYPES = [t for t in STATEMENT_TYPES if t not in ("truth_teller", "liar")]   # no roles here
 
 LEVELS = {
     1: {"grids": ["2x2"], "chests": (3, 3), "types": ["is_mimic", "not_mimic"],
@@ -53,10 +58,10 @@ LEVELS = {
         "types": ["is_mimic", "not_mimic", "either_one", "same_kind", "if_then", "next_to"],
         "show_count": True, "silent": (0, 1), "target_difficulty": (2, 4),
         "quiet_chance": 0.2, "trap_chance": 0.3},
-    4: {"grids": ["3x3", "2x3"], "chests": (5, 6), "types": list(STATEMENT_TYPES),
+    4: {"grids": ["3x3", "2x3"], "chests": (5, 6), "types": [t for t in AGENT_TYPES if t not in NEW_TYPES],
         "show_count": True, "silent": (0, 1), "target_difficulty": (3, 5),
         "quiet_chance": 0.2, "trap_chance": 0.3},
-    5: {"grids": ["3x3"], "chests": (5, 7), "types": list(STATEMENT_TYPES),
+    5: {"grids": ["3x3"], "chests": (5, 7), "types": [t for t in AGENT_TYPES if t not in NEW_TYPES],
         "show_count": False, "silent": (1, 1), "target_difficulty": (4, 5),
         "trap_chance": 0.3},
 }
@@ -155,28 +160,92 @@ def make_brief_for(level: int, rng: random.Random, logic: LogicSettings | None =
     return brief
 
 
+def measure_draft(room, trace):
+    # Unbounded difficulty of a draft, on the same scale as the player's rating.
+    return measure(dict(room, meta={"assumption_depth": trace["max_depth"],
+                                    "case_splits": trace["case_splits"]}))
+
+
+def make_brief_for_rating(rating: float, rng: random.Random, logic: LogicSettings | None = None,
+                          shift: int = 0, unlocked=None) -> dict:
+    # A brief from a random mix of difficulty dials (see difficulty.py): up to 9 chests.
+    # unlocked: the player's unlocked skills (Player Tracker); None = by rating alone.
+    # (Special Betrayer/Confused chests come from the algorithmic generator only.)
+    logic = logic or LogicSettings()
+    unlocked = list(unlocked) if unlocked is not None else unlocked_skills(rating)
+    target = max(1.0, rating + STRETCH + SHIFT_STEP * shift)
+    budget = target
+    for _ in range(6):                      # make it easier if the switches rule it out
+        levels = recipe(budget, rating, rng)
+        f = settings_fields(levels, rating, rng)
+        n = f["num_chests"]
+        types = logic.types_for_level([t for t in unlocked if t in STATEMENT_TYPES
+                                       and t not in ("truth_teller", "liar")]
+                                      or f["allowed_types"])
+        types = [t for t in types if t not in ("truth_teller", "liar")]
+        ids = [chr(ord("A") + i) for i in range(n)]
+        mimics = sorted(rng.sample(ids, rng.randint(1, max(1, n // 2))))
+        show_count = (f["show_mimic_count"] or not logic.on["hidden_count"]
+                      or "hidden_count" not in unlocked)
+        silent = f["silent"]
+        quiet = show_count and logic.on["quiet"] and rng.random() < f["quiet_chance"]
+        if quiet:
+            silent = n - 2
+        trap = silent > 0 and logic.on["trap"] and rng.random() < f["trap_chance"]
+        cells = pick_layout(f["rows"], f["cols"], n, rng, varied=logic.on["layout"])
+        twists = [t for t, needs in TWISTS if needs is None or needs in types]
+        brief = {
+            "level": int(rating), "rating": rating,
+            "grid": f"{f['rows']}x{f['cols']}", "num_chests": n,
+            "chest_positions": {i: list(c) for i, c in zip(ids, cells)},
+            "num_mimics": len(mimics), "mimics": mimics, "allowed_types": types,
+            **({"allowed_patterns": logic.patterns()} if "pattern" in types else {}),
+            "self_statements": logic.on["self"], "direction_words": logic.on["directions"],
+            "show_mimic_count": show_count, "silent_chests": silent,
+            "quiet_room": quiet, "trap": trap,
+            "target_difficulty": [round(max(1.0, target - 0.7), 1), round(target + 0.7, 1)],
+            "twist": ("Only two chests speak; make every word count." if quiet
+                      else rng.choice(twists)),
+        }
+        if levels["compound"]:
+            brief["focus_types"] = [t for t in COMPOUND if t in types]
+        if not logic.changed() or _brief_possible(brief, rng):
+            return brief
+        budget = max(1.0, budget - 1.0)
+    return make_brief_for(min(5, max(1, int(rating))), rng, logic)   # the old level tables
+
+
 SESSION = {}
 
 def apply_plan(brief: dict, plan: dict | None) -> dict:
     # The Player Tracker's plan tunes the brief: statement types the player is practising
     # (focus_types) and a target difficulty one step easier or harder (difficulty_shift).
+    # A rating brief already includes the shift in its target, so only the old level
+    # briefs apply it here.
     if not plan:
         return brief
     focus = [t for t in plan.get("focus_types") or [] if t in brief["allowed_types"]]
     if focus:
         brief["focus_types"] = focus
     shift = plan.get("difficulty_shift", 0)
-    if shift:
+    if shift and "rating" not in brief:
         lo, hi = brief["target_difficulty"]
         lo, hi = max(1, lo + shift), min(5, hi + shift)
         brief["target_difficulty"] = [lo, max(lo, hi)]
     return brief
 
-def start_session(level: int, seed: int | None = None, logic=None, plan=None) -> dict:
+def start_session(level: int, seed: int | None = None, logic=None, plan=None,
+                  rating: float | None = None) -> dict:
     # plan: the Player Tracker's plan for this player (None: the level's usual brief)
+    # rating: the player's rating; when given, the brief comes from the difficulty dials
     rng = random.Random(seed)
+    if rating is not None:
+        brief = make_brief_for_rating(rating, rng, logic, (plan or {}).get("difficulty_shift", 0),
+                                      (plan or {}).get("unlocked"))
+    else:
+        brief = make_brief_for(level, rng, logic)
     SESSION.clear()
-    SESSION.update(brief=apply_plan(make_brief_for(level, rng, logic), plan), rng=rng,
+    SESSION.update(brief=apply_plan(brief, plan), rng=rng,
                    logic=logic, draft=None, draft_unique=False, final=None, checks=0)
     return SESSION["brief"]
 
@@ -294,7 +363,7 @@ def _fitting_statements(room, speaker, prefer_type=None, n=8):
                 candidates = [[o] for o in pool]
             else:
                 candidates = [[x, y] for x in pool for y in pool
-                              if x < y or t == "if_then" and x != y]
+                              if x < y or t in ("if_then", "x_not_y") and x != y]
         for tg in candidates:
             s = {"speaker": speaker, "type": t, "targets": tg}
             if statement_truth(s, intended, pos, grid) == intended[speaker]:
@@ -351,7 +420,7 @@ def _suggest_changes(room, n=3, for_difficulty=False):
         if room["solution"] not in sols:
             continue
         if len(sols) == 1:
-            d = GeneratorAgent._difficulty(trial, solve_with_trace(trial))
+            d = measure_draft(trial, solve_with_trace(trial))
             miss = 0 if lo <= d <= hi else min(abs(d - lo), abs(d - hi))
             if for_difficulty and (miss or design_problems(trial)):
                 continue
@@ -501,7 +570,7 @@ def check_room(grid_rows: int, grid_cols: int, chests: list, mimics: list,
         lo, hi = SESSION["brief"]["target_difficulty"]
         report["target_difficulty"] = [lo, hi]
         if SESSION["draft_unique"]:
-            d = GeneratorAgent._difficulty(room, trace)
+            d = measure_draft(room, trace)
             report["difficulty"] = d
             if d < lo or d > hi:
                 report["advice"] = ("Too easy: use more indirect clues or fewer direct ones."
@@ -533,6 +602,15 @@ def check_room(grid_rows: int, grid_cols: int, chests: list, mimics: list,
                                                "check again.")
     report["room_as_player_sees_it"] = [
         f"{s['speaker']}: \"{statement_text(s)}\"" for s in room["statements"]]
+
+    issues = list(report.get("brief_problems", [])) + list(report.get("design_problems", []))
+    d = report.get("difficulty")
+    if d is not None:
+        lo, hi = SESSION["brief"]["target_difficulty"]
+        if d < lo - 0.8 or d > hi + 0.8:
+            issues.append(f"difficulty {d} is far outside the brief's {lo} to {hi}")
+    SESSION["draft_issues"] = issues
+
     return report
 
 
@@ -556,6 +634,11 @@ def submit_room(design_note: str) -> dict:
     if not SESSION["draft_unique"]:
         return {"accepted": False, "message": "The last checked draft does not have exactly one "
                 "answer. Revise it and check again."}
+    issues = SESSION.get("draft_issues") or []
+    rejected = SESSION.get("submit_rejections", 0)
+    if issues and rejected < 2:
+        SESSION["submit_rejections"] = rejected + 1
+        return {"accepted": False, "message": "Fix these first: " + "; ".join(issues[:4])}
     SESSION["final"] = dict(SESSION["draft"], design_note=design_note)
     return {"accepted": True, "message": "The room has been delivered to the player."}
 
@@ -564,7 +647,8 @@ from pydantic import BaseModel, Field
 from langchain.tools import tool
 
 StatementType = Literal["is_mimic", "not_mimic", "either_one", "if_then", "same_kind",
-                        "next_to", "pattern"]
+                        "next_to", "pattern", "both", "neither", "at_least_one", "not_both",
+                        "x_not_y"]
 
 class Chest(BaseModel):
     id: str = Field(description="Chest id: A, B, C... in reading order")
@@ -634,6 +718,7 @@ Game rules:
 - Chests sit on a grid. Each chest is Normal (always tells the truth) or a Mimic (always lies).
 - Each chest makes at most one statement; some chests stay silent.
 - A room must have exactly one answer.
+- Rooms can have up to 9 chests (a 3x3 grid); letters run A to I.
 
 Statement types (type, targets):
 - is_mimic [X]: "Chest X is a mimic."         - not_mimic [X]: "Chest X is not a mimic."
@@ -641,13 +726,18 @@ Statement types (type, targets):
 - if_then [X, Y]: "If Chest X is a mimic, then Chest Y is a mimic."
 - same_kind [X, Y]: "Chest X and Chest Y are the same kind."
 - next_to [X]: "Chest X is next to a mimic." (directly left, right, above or below; not diagonal)
+- both [X, Y]: "Chest X and Chest Y are both mimics."
+- neither [X, Y]: "Neither Chest X nor Chest Y is a mimic."
+- at_least_one [X, Y]: "At least one of Chest X and Chest Y is a mimic."
+- not_both [X, Y]: "Chest X and Chest Y are not both mimics."
+- x_not_y [X, Y]: "Chest X is a mimic, but Chest Y is not." (order matters)
 - pattern [name], where name is one of:
 {pattern_help}
   What the patterns mean exactly:
 {pattern_rules}
 A chest may talk about itself in two ways: next_to ("I am next to a mimic") and if_then
 with itself as the "if" part ("If I am a mimic, then Chest B is a mimic"). Put its own id in
-targets and the player reads "I" or "me". Never put the speaker in either_one or same_kind
+targets and the player reads "I" or "me". Never put the speaker in any other two-chest type, e.g. either_one or same_kind
 ("Exactly one of Chest C and me..." always makes C a mimic; "Chest C and I are the same
 kind" always makes C Normal), never as the "then" part of if_then, and never say "I am a
 mimic" (no chest can say that).
@@ -730,8 +820,8 @@ def keep_going_until_submitted(state, runtime):
 GUARDRAILS = [
     one_tool_call_at_a_time,
     keep_going_until_submitted,
-    ModelCallLimitMiddleware(run_limit=24),
-    ToolCallLimitMiddleware(run_limit=20),
+    ModelCallLimitMiddleware(run_limit=36),
+    ToolCallLimitMiddleware(run_limit=30),
     ToolRetryMiddleware(max_retries=2, initial_delay=0.5),
 ]
 
@@ -794,11 +884,13 @@ def print_trace(steps):
         print(f"{labels[s['step']] + ':':<14}{detail}")
 
 
-def generate_room(agent, level=2, seed=None, show_trace=True, logic=None, plan=None):
+def generate_room(agent, level=2, seed=None, show_trace=True, logic=None, plan=None,
+                  rating=None):
     # Run the agent once and return (room, steps). Falls back to the algorithmic generator.
     # logic: on/off switches (LogicSettings); None means everything is on.
     # plan: the Player Tracker's plan (focus_types, difficulty_shift); None for none.
-    brief = start_session(level, seed, logic, plan)
+    # rating: the player's rating; when given, the room's difficulty comes from the dials.
+    brief = start_session(level, seed, logic, plan, rating)
     request = "Design the next room."
     error = None
     try:
@@ -813,11 +905,17 @@ def generate_room(agent, level=2, seed=None, show_trace=True, logic=None, plan=N
     room = SESSION["final"]
     source = "agent"
     if room is None:
+        error = error or "the agent stopped without submitting (call limit reached or it kept replying in text)"
         source = "fallback"
-        room = GeneratorAgent(seed=seed).generate(
-            profile={"level": brief["level"],
-                     "focus_types": brief.get("focus_types"),
-                     "target_difficulty": brief["target_difficulty"]}, logic=logic)
+        if rating is not None:
+            room = generate_for_rating(rating, logic=logic, focus_types=brief.get("focus_types"),
+                                       shift=(plan or {}).get("difficulty_shift", 0),
+                                       unlocked=(plan or {}).get("unlocked"))
+        else:
+            room = GeneratorAgent(seed=seed).generate(
+                profile={"level": brief["level"],
+                         "focus_types": brief.get("focus_types"),
+                         "target_difficulty": brief["target_difficulty"]}, logic=logic)
         if show_trace:
             print(f"\n[The agent did not deliver a room{': ' + error if error else ''}. "
                   "Using the algorithmic generator.]")
@@ -829,7 +927,7 @@ def generate_room(agent, level=2, seed=None, show_trace=True, logic=None, plan=N
         "brief": brief,
         "design_note": room.pop("design_note", None),
         "skills": sorted({s["type"] for s in room["statements"]}),
-        "difficulty": GeneratorAgent._difficulty(room, trace),
+        "difficulty": measure_draft(room, trace),
         "assumption_depth": trace["max_depth"],
         "tool_calls": sum(s["step"] == "action" for s in steps),
         "reminders": sum(s["step"] == "harness" for s in steps),
