@@ -38,6 +38,16 @@ def make_room_id(level: int | None = None) -> str:
     prefix = f"L{level}-" if level else ""
     return f"{prefix}{stamp}-{secrets.token_hex(3)}"
 
+# FOR EXPERIENCE TRACKING (counts condition in a room)
+def room_skills(room: dict) -> dict:
+    """How much of each condition a room has: statements per type (the trap says
+    nothing, so it doesn't count)."""
+    out = {}
+    for s in room["statements"]:
+        if not is_trap(s):
+            out[s["type"]] = out.get(s["type"], 0) + 1
+    return out
+
 # --------------------------------------------------------------------------
 # Rules and instructions shown with every room
 # --------------------------------------------------------------------------
