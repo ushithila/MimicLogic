@@ -59,7 +59,7 @@ def measure(room: dict) -> float:
     return round(score, 2)
 
 
-def build_settings(fields: dict, focus_types, logic) -> Settings:
+def build_settings(fields: dict, focus_types, logic, focus_weight=None, rating=0.0) -> Settings:
     s = Settings(rows=fields["rows"], cols=fields["cols"], num_chests=fields["num_chests"],
                  allowed_types=list(fields["allowed_types"]),
                  silent_chests=fields["silent"], show_mimic_count=fields["show_mimic_count"],
@@ -76,9 +76,13 @@ def build_settings(fields: dict, focus_types, logic) -> Settings:
         s.trap_chance *= logic.on["trap"]
         if not logic.on["hidden_count"]:
             s.show_mimic_count = True
+    if rating >= 5 and (logic is None or logic.on["roles"]):
+        s.role_chance = 0.6                     # betrayer / confused chests, from rating 5
     focus = [t for t in focus_types or [] if t in s.allowed_types]
     if focus:                                   # the Player Tracker's practice types
         s.focus_types = focus
+        if focus_weight:                        # stronger after a streak of right answers
+            s.focus_weight = focus_weight
     elif fields["compound_weight"] > 1:         # the "compound" dial
         s.focus_types = [t for t in COMPOUND if t in s.allowed_types] or None
         s.focus_weight = fields["compound_weight"]
@@ -86,7 +90,8 @@ def build_settings(fields: dict, focus_types, logic) -> Settings:
 
 
 def generate_for_rating(rating: float, logic=None, focus_types=None, shift: int = 0,
-                        agent: GeneratorAgent | None = None, seconds: float = 3.0) -> dict:
+                        agent: GeneratorAgent | None = None, seconds: float = 3.0,
+                        focus_weight: float | None = None) -> dict:
     """A uniquely solvable room for a player at `rating`. `seconds` is a soft time limit
     once a first room exists (a single candidate is never cut short)."""
     global _AGENT
@@ -107,7 +112,8 @@ def generate_for_rating(rating: float, logic=None, focus_types=None, shift: int 
         if time.monotonic() > (deadline if best is not None else hard):
             break
         levels = recipe(budget, rating, rng)
-        s = build_settings(settings_fields(levels, rating, rng), focus_types, logic)
+        s = build_settings(settings_fields(levels, rating, rng), focus_types, logic,
+                           focus_weight, rating)
         if not s.allowed_types:
             raise RuntimeError("No clue types are switched on.")
         room = None

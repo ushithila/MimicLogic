@@ -39,10 +39,11 @@ import time
 import uuid
 
 from logic_settings import SWITCHES, LogicSettings
-from puzzle import LEVEL_UNLOCKS, count_silent, render, rules_text
-from player_tracker import PlayerTracker
+from puzzle import LEVEL_UNLOCKS, count_silent, render, room_skills, rules_text
+from player_tracker import PlayerTracker, TYPE_NAMES
 from solver import check_answer, misread_types, solve_all, solve_with_trace, symbolic_hint
 from room_bank import RoomBank
+
 
 MAX_GENERATION_TRIES = 3
 MIN_LEVEL, MAX_LEVEL = 1, 10 ** 6  # no ceiling
@@ -69,6 +70,7 @@ def plan_for(plan_ref: dict, level: int) -> dict:
         if plan.level == level:
             out["rating"] = plan.rating
             out["difficulty_shift"] = plan.difficulty_shift
+            out["focus_weight"] = plan.focus_weight
     return out
 
 
@@ -87,7 +89,7 @@ def make_generator(mode: str, show_trace: bool, logic: LogicSettings, solver_che
             p = plan_for(plan_ref, level)
             return endless_generator.generate_for_rating(
                 p["rating"], logic=logic, focus_types=p.get("focus_types"),
-                shift=p.get("difficulty_shift", 0))
+                shift=p.get("difficulty_shift", 0, focus_weight=p.get("focus_weight")))
         return "algorithmic generator", fast, symbolic_hints, None
 
     if mode == "offline":
@@ -626,6 +628,7 @@ def run(state: GameState, bank, generate, slow: bool, log: GameLog, logic: Logic
                          source=meta.get("source", "algorithmic"),
                          difficulty=meta.get("difficulty"),
                          statement_types=sorted({s["type"] for s in room["statements"]}),
+                         skill_counts=room_skills(room),
                          num_chests=len(room["chests"]),
                          grid=f"{room['grid']['rows']}x{room['grid']['cols']}",
                          silent=count_silent(room),
@@ -634,7 +637,7 @@ def run(state: GameState, bank, generate, slow: bool, log: GameLog, logic: Logic
                          logic_off=logic.changed(),
                          hints_used=len(turn.hints), marks=dict(turn.marks),
                          solver_agent=meta.get("solver_agent", {}).get("verdict"),
-                         solution=mimics, seconds=seconds)
+                         solution=mimics, seconds=seconds,)
 
             if guess is None:
                 print(f"  Skipped. The mimics were: {', '.join(mimics)}.")
@@ -682,7 +685,10 @@ def run(state: GameState, bank, generate, slow: bool, log: GameLog, logic: Logic
                   + (f"  |  streak {state.streak}" if state.streak > 1 else "")
                   + f"  |  Level {coach.level}"
                   + ("" if coach.on else f" ({coach.progress()})"))
-
+            
+            if coach.on:
+                print("\nSkills:\n" + skill_bars(coach.tracker))
+                
             raw = ask("\nPlay another? [Y/n]: ").lower()
             if raw.startswith("n") or raw in ("q", "m"):
                 break
@@ -746,6 +752,14 @@ def play(mode: str, level: int = 1, show_trace: bool = False, use_bank: bool = T
     if log.path and rooms_total + state.rooms:
         print(f"Results saved to {log.path}.")
     print("Thanks for playing Mimic Logic!")
+    
+# Adding the bars 
+
+def skill_bars(tracker) -> str:
+    unlocked = tracker._unlocked(tracker.rating)
+    return "\n".join(
+        f"  {TYPE_NAMES[t]:<28} [{'#' * int(v // 10):.<10}] {v:3.0f}"
+        for t, v in tracker.skills.items() if t in unlocked)
 
 
 def main():
