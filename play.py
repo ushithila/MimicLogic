@@ -665,6 +665,10 @@ def experience_menu(coach, logic: LogicSettings, demo: bool, bank=None):
         except (IndexError, ValueError, KeyError):
             print("  Couldn't read that. Examples: l 6   s 5   3 80   a 50   p expert")
             continue
+        if cmd in ("a", "p") or cmd.isdigit():
+            # hand-set bars should decide what's practised: forget the play history the
+            # tracker judges performance from (real play builds it up again)
+            tracker.history = []
         _replan(coach)
         if bank is not None:
             bank.want([coach.level])
