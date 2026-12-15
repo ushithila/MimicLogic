@@ -1,4 +1,4 @@
-**# Mimic Logic: Puzzle Generator, Solver and Player Tracker
+# Mimic Logic: Puzzle Generator, Solver and Player Tracker
 
 Generates grid-based Mimic Logic rooms with the basic rules (Normal chests tell the truth, Mimics lie), solves them, gives players hints, and adapts to how each player plays. Every room is checked by the symbolic solver and has exactly one answer.
 
