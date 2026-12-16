@@ -40,7 +40,7 @@ Under them sit plain-Python cores, no language model: the **symbolic solver** (`
 | `generator_agent.py` | The algorithmic generator and a command-line tool |
 | `offline_model.py` | Optional. Scripted stand-ins for the models (not LLMs), to run both notebooks and the game without an API key or as a demo backup |
 | `sample_rooms.json` | One sample room for each level, 1 to 5, from the algorithmic generator |
-| `requirements.txt` | The Python packages the notebooks and `play.py` need (the web server needs two more, see [Playing in the browser](#playing-in-the-browser)) |
+| `requirements.txt` | The Python packages the notebooks, `play.py` and the web server need |
 
 Keep all the `.py` files in the same folder. The browser front end lives in its own folder, `MimicLogic/`.
 
@@ -51,7 +51,7 @@ Keep all the `.py` files in the same folder. The browser front end lives in its 
 - **Python 3.10 or newer** ([python.org](https://www.python.org/downloads/)). On Windows, tick **"Add Python to PATH"** during the install.
 - **VS Code** with the **Python** and **Jupyter** extensions (both by Microsoft), or a Google account for Colab.
 - An **OpenRouter API key** from [openrouter.ai/settings/keys](https://openrouter.ai/settings/keys). Each room costs a few model calls; with `gpt-4.1-mini` that is well under a cent per room, and the 7-room evaluation costs a few cents.
-- Only for the browser version: **Node.js 20 or newer** ([nodejs.org](https://nodejs.org/)). The browser version, `play.py --fast` and the checks need no API key.
+- Only for the browser version: **Node.js 18 or newer** ([nodejs.org](https://nodejs.org/)). The browser version, `play.py --fast` and the checks need no API key.
 
 ### Option A: run locally in VS Code
 
@@ -289,26 +289,37 @@ bank.want([2, 1])            # while the player solves it: the harder and easier
 
 ## Playing in the browser
 
-The browser version has the same game as `play.py --fast`: rooms from the endless generator, symbolic hints and the Player Tracker's built-in rules, so it needs **no API key**. It has two parts: `server.py` (the Python API) and the React front end in `MimicLogic/`.
+You need **Python 3.10+** and **Node 18+** ([nodejs.org](https://nodejs.org/)).
 
-**What you need:** the Python setup above, plus **Node.js 20 or newer** ([nodejs.org](https://nodejs.org/)).
-
-**1. Start the server.** In a terminal in the project folder, with `.venv` active:
+**1. Backend** (terminal 1, in the project folder with `.venv` active)
 
 ```bash
-pip install fastapi uvicorn          # once
+pip install -r requirements.txt
 uvicorn server:app --reload --port 8000
 ```
 
-**2. Start the front end.** In a second terminal:
+Check it works: open [http://127.0.0.1:8000/api/state](http://127.0.0.1:8000/api/state). You should see JSON.
+
+**2. Frontend** (terminal 2)
 
 ```bash
 cd MimicLogic
-npm install                          # once
+npm install
 npm run dev
 ```
 
-**3. Open the address Vite prints** (usually [http://localhost:5173](http://localhost:5173)). The front end forwards every `/api/...` request to the server on port 8000, so keep both terminals running.
+Open [http://localhost:5173/](http://localhost:5173/). Start the backend first: the frontend sends every `/api/...` request to port 8000 (see `MimicLogic/vite.config.js`).
+
+**One server (optional)**
+
+```bash
+cd MimicLogic && npm run build && cd ..
+uvicorn server:app --port 8000
+```
+
+Then open [http://localhost:8000/](http://localhost:8000/).
+
+The web version uses the algorithmic generator, so it needs no API key. The terminal game (`python play.py`) is unchanged.
 
 In the browser:
 
@@ -411,9 +422,9 @@ room = endless_generator.generate_for_rating(plan.rating, logic=logic,
 | Changed an agent in a notebook, but `play.py` behaves the old way | `mimic_agent.py`, `solver_agent.py` and `tracker_agent.py` are copies of Sections 1–4 of the generator, solver and tracker notebooks. Make the same change there. |
 | `ImportError: cannot import name 'solve_all' from 'puzzle'` | The solvers moved to `solver.py`. Import them from there (`from solver import solve_all`), and restart the notebook kernel. |
 | `play.py` crashes with "No module named 'dotenv'" when you click Run | VS Code is using the wrong Python. Run `.venv\Scripts\activate`, then `python play.py`, or pick the `.venv` interpreter (**Python: Select Interpreter**). |
-| `ModuleNotFoundError: No module named 'fastapi'` (or `uvicorn` not found) | The web server needs two extra packages: `pip install fastapi uvicorn` with `.venv` active. |
+| `ModuleNotFoundError: No module named 'fastapi'` (or `uvicorn` not found) | Run `pip install -r requirements.txt` again with `.venv` active. |
 | The browser shows "Failed to fetch" or a proxy error | `server.py` isn't running. Start it with `uvicorn server:app --reload --port 8000` from the project folder, in a second terminal. |
-| `npm` is not recognized | Install Node.js 20 or newer, then open a new terminal. |
+| `npm` is not recognized | Install Node.js 18 or newer, then open a new terminal. |
 | A room says "Couldn't build a room with these logic settings" | Your switches rule out every room at this level. Switch more statement types back on in Logic settings. |
 | `ModuleNotFoundError: No module named 'puzzle'` | The `.py` files aren't in the same folder as the notebook, or VS Code opened a different folder. |
 | `ModuleNotFoundError: No module named 'langchain'` | The notebook is using the wrong kernel. Select the `.venv` one. |
