@@ -5,9 +5,7 @@ const next = (m) => (m === "normal" ? "mimic" : m === "mimic" ? undefined : "nor
 
 export default function Room({ room, go, onRules, onResult }) {
   const start = useRef(Date.now());
-  // tagged chests are marked for the player: a betrayer is a mimic, a confused chest is normal
-  const [marks, setMarks] = useState(() => Object.fromEntries(
-    room.statements.filter((s) => s.role).map((s) => [s.speaker, s.role === "betrayer" ? "mimic" : "normal"])));
+  const [marks, setMarks] = useState({});
   const [hints, setHints] = useState([]);
   const [left, setLeft] = useState(room.hints_left);
   const [busy, setBusy] = useState(false);
@@ -18,10 +16,9 @@ export default function Room({ room, go, onRules, onResult }) {
   const ids = room.chests.map((c) => c.id);
   const mimics = ids.filter((c) => marks[c] === "mimic");
 
-  const cycle = (c) => {
-    if (say[c]?.role) return;
-    setMarks((m) => { const n = { ...m }; const v = next(m[c]); v ? (n[c] = v) : delete n[c]; return n; });
-  };
+  const cycle = (c) => setMarks((m) => {
+    const n = { ...m }; const v = next(m[c]); v ? (n[c] = v) : delete n[c]; return n;
+  });
   const call = async (fn) => {
     setBusy(true); setErr("");
     try { await fn(); } catch (e) { setErr(e.message); }
@@ -41,10 +38,9 @@ export default function Room({ room, go, onRules, onResult }) {
       if (!ch) { cells.push(<div className="empty" key={`${r}${c}`} />); continue; }
       const s = say[ch.id], m = marks[ch.id];
       cells.push(
-        <button key={ch.id} className={`chest ${m || ""}`} onClick={() => cycle(ch.id)} disabled={!!s?.role}>
+        <button key={ch.id} className={`chest ${m || ""}`} onClick={() => cycle(ch.id)}>
           <div className="row">
             <span className="letter">{ch.id}</span>
-            {s?.role && <span className="chip">{s.role}</span>}
             <span className={`pill ${m || ""}`}>{m === "mimic" ? "Mimic" : m === "normal" ? "Normal" : "Unmarked"}</span>
           </div>
           <p className={s ? "" : "mut"}>{s ? `“${s.text}”` : "Says nothing"}</p>
@@ -58,12 +54,19 @@ export default function Room({ room, go, onRules, onResult }) {
       <div className="row">
         <button className="btn" onClick={() => go("home")}>← Menu</button>
         <h2>Room {room.number}</h2>
-        <span className="card tight">Mimics: {room.mimic_count ?? "???"}</span>
+        <span className="card tight">
+          Mimics: {room.mimic_count ?? "???"}
+          {room.roles && ` · Betrayers: ${room.roles.betrayer} · Confused: ${room.roles.confused}`}
+          {room.slack ? " (each may be off by 1)" : ""}
+        </span>
       </div>
       <div className="cols">
         <div>
           <div className="grid" style={{ gridTemplateColumns: `repeat(${room.grid.cols}, 1fr)` }}>{cells}</div>
-          <p className="mut sm" style={{ marginTop: 16 }}>Click a chest to cycle Normal → Mimic → clear. Tagged chests are marked for you.</p>
+          <p className="mut sm" style={{ marginTop: 16 }}>
+            Click a chest to cycle Normal → Mimic → clear.
+            {room.roles && " Betrayers count as Mimics; Confused chests are Normal. Nothing marks them, so use the counts."}
+          </p>          
           {hints.map((h, i) => <p key={i} className="hint"><b>Hint {i + 1}:</b> {h}</p>)}
         </div>
         <aside className="card side">

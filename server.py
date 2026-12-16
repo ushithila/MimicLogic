@@ -9,7 +9,7 @@ from pydantic import BaseModel
 import endless_generator
 from logic_settings import SWITCHES, LogicSettings
 from player_tracker import PlayerTracker
-from puzzle import count_silent, rules_text, statement_text
+from puzzle import count_silent, has_roles, rules_text, statement_text
 from solver import check_answer, misread_types, solve_with_trace, symbolic_hint
 
 try:
@@ -25,6 +25,7 @@ class Game:
     def __init__(self):
         self.tracker = PlayerTracker(1, allowed_types=logic.statement_types)
         self.room, self.hints = None, []
+        self.seen_roles = False
         self.rooms = self.played = self.correct = self.streak = 0
 
 
@@ -42,9 +43,10 @@ def public(room):
     """The room as the player may see it: never the solution."""
     h = room["hints"]
     return {"id": room["id"], "number": G.rooms, "grid": room["grid"], "chests": room["chests"],
-            "statements": [{"speaker": s["speaker"], "text": statement_text(s),
-                            "role": s.get("role")} for s in room["statements"]],
+            "statements": [{"speaker": s["speaker"], "text": statement_text(s)}
+                           for s in room["statements"]],
             "mimic_count": h["mimic_count"] if h["show_mimic_count"] else None,
+            "roles": h.get("roles"), "slack": h.get("slack", 0),
             "hints_left": 2 - len(G.hints)}
 
 
@@ -75,8 +77,8 @@ def next_room():
     except RuntimeError as e:               # the switches rule out every room
         raise HTTPException(400, f"Couldn't build a room with these logic settings ({e}).")
     G.room, G.hints = room, []
+    G.seen_roles = G.seen_roles or has_roles(room)
     G.rooms += 1
-    G.shown = time.time()
     return public(room)
 
 
@@ -125,12 +127,12 @@ def answer(body: Answer):
     return {"correct": ok, "message": message, "mimics": mimics,
             "trace": [] if ok else solve_with_trace(room)["trace"],
             "plan": {"message": plan.message, "focus_types": plan.focus_types},
-            "stats": stats()}
+            "stats": stats(), "roles": room.get("roles") or {},}
 
 
 @app.get("/api/rules")
 def rules():
-    return rules_text()
+    return rules_text(show_roles=G.seen_roles)
 
 
 def settings_list():
