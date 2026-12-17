@@ -409,15 +409,28 @@ def giveaway_reveals(stmt: dict, room: dict) -> list[str]:
     - it settles another chest either way ('Exactly one of Chest C and me is a mimic':
       a Normal speaker means C is the mimic, and a Mimic speaker means both are, so C
       is a mimic whatever the speaker is).
-    'I am not a mimic' (the trap) is never a giveaway: any chest can say it."""
-    if is_trap(stmt) or has_roles(room):
+    'I am not a mimic' (the trap) is never a giveaway: any chest can say it.
+    In rooms with special chests the same holds, with Betrayers and Confused chests as
+    possible speakers when the counts allow them."""
+    if is_trap(stmt):
         return []
+    h = room.get("hints", {})
+    roles = h.get("roles") or {}
+    if roles and stmt["type"] in HONESTY_TYPES:
+        return []                       # these depend on hidden roles, not on kinds alone
+    # In a room with special chests, a speaker may also be a Betrayer (a Mimic telling the
+    # truth) or Confused (a Normal chest lying), but only if the counts allow one at all.
+    # With "Betrayers: 0", a statement that is always true can only come from an honest
+    # Normal chest, so it still gives the speaker away.
+    betrayer_ok = bool(roles) and count_range(room, roles.get("betrayer", 0))[1] > 0
+    confused_ok = bool(roles) and count_range(room, roles.get("confused", 0))[1] > 0
     ids = [c["id"] for c in room["chests"]]
     pos = {c["id"]: (c["row"], c["col"]) for c in room["chests"]}
     grid = grid_of(room)
-    h = room.get("hints", {})
     if h.get("show_mimic_count"):
-        sets = itertools.combinations(ids, h["mimic_count"])
+        lo, hi = count_range(room, h["mimic_count"]) if roles else (h["mimic_count"],) * 2
+        sets = (combo for k in range(lo, min(hi, len(ids)) + 1)
+                for combo in itertools.combinations(ids, k))
     else:
         sets = (combo for k in range(1, len(ids) + 1)
                 for combo in itertools.combinations(ids, k))
@@ -429,12 +442,14 @@ def giveaway_reveals(stmt: dict, room: dict) -> list[str]:
         m = {c: c in mimics for c in ids}
         truth = statement_truth(stmt, m, pos, grid)
         truths.add(truth)
-        if truth == (not m[sp]):            # this arrangement lets the speaker say it
+        if (truth == (not m[sp])            # this arrangement lets the speaker say it
+                or (betrayer_ok and m[sp] and truth)
+                or (confused_ok and not m[sp] and not truth)):
             for c in named:
                 seen[c].add(m[c])
         if len(truths) == 2 and all(len(v) == 2 for v in seen.values()):
             return []
-    if len(truths) < 2:
+    if len(truths) < 2 and not roles:
         return [sp]
     return [c for c in named if len(seen[c]) < 2]
 

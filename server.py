@@ -154,5 +154,81 @@ def toggle(key: str):
     return {"message": message, "settings": settings_list()}
 
 
+# --------------------------------------------------------------------------
+# Demo controls (for presentations). Open http://localhost:8000/docs, use
+# POST /api/demo -> "Try it out", then refresh the game page.
+# Same presets as play.py --demo.
+# --------------------------------------------------------------------------
+from player_tracker import TYPE_NAMES
+
+DEMO_PRESETS = {
+    "beginner": ("Just started", 1.5, {}),
+    "learning": ("Knows the basics, shaky on if-then", 3.5,
+                 {"is_mimic": 70, "not_mimic": 65, "either_one": 45, "same_kind": 40,
+                  "if_then": 15, "next_to": 25}),
+    "skilled": ("Solid on clues; new to special chests", 5.5,
+                {"is_mimic": 90, "not_mimic": 85, "either_one": 80, "same_kind": 75,
+                 "if_then": 70, "next_to": 65, "pattern": 50, "both": 45, "neither": 40,
+                 "at_least_one": 30, "not_both": 35, "hidden_count": 30}),
+    "expert": ("Everything unlocked, fuzzy counts included", 8.5,
+               {t: 80 for t in TYPE_NAMES}),
+}
+
+
+class Demo(BaseModel):
+    preset: str | None = None               # beginner, learning, skilled, expert
+    rating: float | None = None             # e.g. 6.5 (the level is the whole number)
+    streak: int | None = None               # right answers in a row
+    all_skills: float | None = None         # set every skill bar (0-100)
+    skills: dict[str, float] = {}           # e.g. {"if_then": 80, "betrayer": 50}
+
+
+@app.get("/api/demo")
+def demo_info():
+    """The presets and the skill names you can set."""
+    t = G.tracker
+    return {"presets": {k: v[0] for k, v in DEMO_PRESETS.items()},
+            "skills": list(t.skills), "rating": round(t.rating, 2), "level": t.level,
+            "streak": t.streak(),
+            "practising": t.plan.focus_types if t.plan else []}
+
+
+@app.post("/api/demo")
+def demo(body: Demo):
+    """Set the level, streak and skill bars by hand; the next room uses them."""
+    t = G.tracker
+    if body.preset and body.preset not in DEMO_PRESETS:
+        raise HTTPException(400, f"Presets: {', '.join(DEMO_PRESETS)}.")
+    bad = [k for k in body.skills if k not in t.skills]
+    if bad:
+        raise HTTPException(400, f"Unknown skills {bad}. Skills: {', '.join(t.skills)}.")
+    bars_changed = False
+    if body.preset:
+        _, rating, bars = DEMO_PRESETS[body.preset]
+        t.rating = rating
+        t.skills = {k: float(bars.get(k, 0)) for k in t.skills}
+        bars_changed = True
+    if body.rating is not None:
+        t.rating = max(1.0, float(body.rating))
+    if body.all_skills is not None:
+        v = max(0.0, min(100.0, body.all_skills))
+        t.skills = {k: v for k in t.skills}
+        bars_changed = True
+    for k, v in body.skills.items():
+        t.skills[k] = max(0.0, min(100.0, float(v)))
+        bars_changed = True
+    if body.streak is not None:
+        t.set_streak(body.streak)
+        G.streak = max(0, int(body.streak))
+    if bars_changed:
+        # hand-set bars should decide what's practised: forget the history the tracker
+        # judges performance from (real play builds it up again)
+        t.history = []
+    t._rated = t.last                       # don't re-rate the last room
+    t.apply(t.decide(None))                 # new plan: unlocks and practice
+    G.room, G.hints = None, []              # the next room is built for the new settings
+    return demo_info()
+
+
 if os.path.isdir("frontend/dist"):          # after `npm run build`: one server, one URL
     app.mount("/", StaticFiles(directory="frontend/dist", html=True), name="web")
