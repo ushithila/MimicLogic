@@ -23,7 +23,7 @@ logic = LogicSettings.load()
 
 class Game:
     def __init__(self):
-        self.tracker = PlayerTracker(1, allowed_types=logic.statement_types)
+        self.tracker = PlayerTracker(1, allowed_types=logic.skills_on)
         self.room, self.hints = None, []
         self.seen_roles = False
         self.rooms = self.played = self.correct = self.streak = 0
